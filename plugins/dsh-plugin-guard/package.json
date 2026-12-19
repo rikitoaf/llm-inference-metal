@@ -1,0 +1,10 @@
+{
+  "name": "dsh-plugin-guard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pi-agent's guard in dsh: databases only through pi-db, no server access without the user's OK, no push to main/develop/master",
+  "main": "index.mjs",
+  "keywords": ["dsh-plugin"],
+  "license": "MIT"
+}

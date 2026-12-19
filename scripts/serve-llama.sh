@@ -3,6 +3,8 @@
 # Every default was measured on the M5 Pro 24 GB - see README.md section "Tuning reference".
 set -euo pipefail
 source "$(cd "$(dirname "$0")/.." && pwd)/config/stack.env"
+# MODEL_PROFILE=qwen4 is served by upstream llama.cpp with its own flags (README section 35).
+if [[ "$MODEL_PROFILE" == "qwen4" ]]; then exec "$(cd "$(dirname "$0")" && pwd)/serve-llama-qwen4.sh" "$@"; fi
 
 [[ -x "$LLAMA_SERVER" ]] || { echo "error: $LLAMA_SERVER missing - run the build in README step 2" >&2; exit 1; }
 [[ -f "$MODEL" ]]        || { echo "error: model not found: $MODEL" >&2; exit 1; }

@@ -4,9 +4,12 @@
 # touches production splash/splash-src, never changes system settings.
 #
 #   scripts/auto-tests.sh [--gpu] [--quick] [--out DIR]
-#     --gpu    also run the GPU jobs (DSpine stage 2 checks + A/B, park lane, long-context verify rows,
-#              long-context profile, prefill attention v2 A/B, codebase-memory-mcp A/B); needs AC power, takes the
-#              GPU lock per job
+#   MODEL_PROFILE=qwen4 scripts/auto-tests.sh --gpu
+#     --gpu    also run the GPU jobs for the selected MODEL_PROFILE; needs AC power, takes the GPU lock per job.
+#              qwen (27B, config/stack.env's default): DSpine stage 2 checks + A/B, park lane, long-context verify
+#              rows, long-context profile, prefill attention v2 A/B, codebase-memory-mcp A/B, platform bench.
+#              qwen4: platform bench through dsh, then on one server start the doctor, task accuracy
+#              (eval-qwen4-accuracy.sh) and long-context speed (bench-qwen4-splash.sh); ~1-1.5 h
 #     --quick  pass --quick to the GPU jobs (1 seed, 3 prompts)
 #     --out    results directory (default logs/auto-tests/<timestamp>)
 #
@@ -45,6 +48,11 @@ run_job() {  # run_job JOB command...   (stdout+stderr to OUT/JOB.log)
 }
 
 export PYTHONDONTWRITEBYTECODE=1
+# The profile config/stack.env resolves (MODEL_PROFILE, or qwen4 for SPLASH_ENGINE=qwen4-*, else qwen): it picks the
+# GPU jobs. Exported so the platform bench's dsh runs and server start use the same model.
+model_profile="$(bash -c 'source "$1/config/stack.env" >/dev/null 2>&1; echo "$MODEL_PROFILE"' _ "$STACK_ROOT")"
+export MODEL_PROFILE="$model_profile"
+echo "model profile: $model_profile" >> "$summary"
 
 # 1. Script syntax (CPU)
 run_job shell-syntax bash -c "for f in '$STACK_ROOT'/scripts/*.sh '$STACK_ROOT'/scripts/lib/*.sh; do bash -n \"\$f\" || exit 1; done"
@@ -53,7 +61,7 @@ run_job shell-syntax bash -c "for f in '$STACK_ROOT'/scripts/*.sh '$STACK_ROOT'/
 run_job session-tool-share python3 -I "$STACK_ROOT/splash/tools/session_tool_share.py" \
   --out-json "$out/session-tool-share.json" --out-md "$out/session-tool-share.md"
 
-# 3. Compaction settings (CPU): dynamic = (window - 10000) / window; DSH_SHORT_CONTEXT=1 = the fixed early threshold
+# 3. Compaction settings (CPU): dynamic = (window - 16384) / window; DSH_SHORT_CONTEXT=1 = the fixed early threshold
 run_job shortctx-toggle bash -c "
   cd '$STACK_ROOT'
   dynamic=\$(bash -c 'source scripts/dsh-env.sh >/dev/null 2>&1; compaction_settings')
@@ -67,6 +75,22 @@ run_job plugin-unit-tests bash -c "
   cd '$STACK_ROOT' && source config/stack.env && export PATH=\"\$NODE_BIN:\$PATH\"
   for plugin in plugins/dsh-plugin-fast-search/*.mjs; do node -e \"import('./\$plugin').then(() => console.log('loads: \$plugin'))\" || exit 1; done
   node scripts/test-graph-first-reminder.mjs && node scripts/test-cbm-mcp-filter.mjs"
+
+# 3a2. dsh harness plugins added for Qwen4 (CPU, fake model server on its own port; the real server can stay up):
+#      runaway rescue (thinking back on after the rescue, the turn goes on: 2026-12-09), the guard (pi's database,
+#      push and server rules; needs ../pi-agent), the context manager, and the offline self-tests of the Qwen4 tools.
+run_job runaway-tests bash -c "
+  cd '$STACK_ROOT' && source config/stack.env && export PATH=\"\$NODE_BIN:\$PATH\"
+  node --test scripts/test-runaway.mjs && scripts/test-runaway-e2e.sh"
+if [[ -f "${PI_AGENT_ROOT:-$STACK_ROOT/../pi-agent}/extensions/guard.ts" ]]; then
+  run_job guard-e2e "$STACK_ROOT/scripts/test-guard-e2e.sh"
+else
+  record guard-e2e SKIP "pi-agent not found next to this repo (PI_AGENT_ROOT=...)"
+fi
+run_job context-manager-tests bash -c "
+  cd '$STACK_ROOT' && source config/stack.env && export PATH=\"\$NODE_BIN:\$PATH\"
+  node scripts/test-context-manager.mjs && scripts/test-context-manager-e2e.sh"
+run_job qwen4-tool-self-tests bash -c "cd '$STACK_ROOT' && scripts/kl-qwen4-kv.sh --self-test && scripts/eval-qwen4-accuracy.sh --self-test"
 
 # 3b. Platform benchmark task files and graders (CPU). The benchmark lives in the gitignored
 #     workspace/platform-bench/ (company-internal content); skipped on a checkout without it.
@@ -105,6 +129,8 @@ fi
 dspine_ab="$STACK_ROOT/splash/tools/dspine/ab_dspine.sh"
 if (( ! run_gpu )); then
   record dspine-ab SKIP "GPU jobs need --gpu"
+elif [[ "$model_profile" != qwen ]]; then
+  record dspine-ab SKIP "a 27B job; MODEL_PROFILE=qwen runs it"
 elif [[ ! -x "$dspine_ab" ]]; then
   record dspine-ab SKIP "$dspine_ab not written yet (DSpine port in progress)"
 elif ! on_ac_power; then
@@ -120,6 +146,8 @@ fi
 park_ab="$STACK_ROOT/splash/tools/park_ab.sh"
 if (( ! run_gpu )); then
   record park-ab SKIP "GPU jobs need --gpu"
+elif [[ "$model_profile" != qwen ]]; then
+  record park-ab SKIP "a 27B job; MODEL_PROFILE=qwen runs it"
 elif [[ ! -x "$park_ab" ]]; then
   record park-ab SKIP "$park_ab not written yet"
 elif ! on_ac_power; then
@@ -136,6 +164,8 @@ fi
 longctx_ab="$STACK_ROOT/splash/tools/longctx_ab.sh"
 if (( ! run_gpu )); then
   record longctx-ab SKIP "GPU jobs need --gpu"
+elif [[ "$model_profile" != qwen ]]; then
+  record longctx-ab SKIP "a 27B job; MODEL_PROFILE=qwen runs it"
 elif [[ ! -x "$longctx_ab" ]]; then
   record longctx-ab SKIP "$longctx_ab not written yet"
 elif ! on_ac_power; then
@@ -152,6 +182,8 @@ fi
 longctx_profile="$STACK_ROOT/splash/tools/longctx_profile.sh"
 if (( ! run_gpu )); then
   record longctx-profile SKIP "GPU jobs need --gpu"
+elif [[ "$model_profile" != qwen ]]; then
+  record longctx-profile SKIP "a 27B job; MODEL_PROFILE=qwen runs it"
 elif [[ ! -x "$longctx_profile" ]]; then
   record longctx-profile SKIP "$longctx_profile not written yet"
 elif ! on_ac_power; then
@@ -169,6 +201,8 @@ fi
 prefill_ab="$STACK_ROOT/splash/tools/prefill_ab.sh"
 if (( ! run_gpu )); then
   record prefill-ab SKIP "GPU jobs need --gpu"
+elif [[ "$model_profile" != qwen ]]; then
+  record prefill-ab SKIP "a 27B job; MODEL_PROFILE=qwen runs it"
 elif [[ ! -x "$prefill_ab" ]]; then
   record prefill-ab SKIP "$prefill_ab not written yet"
 elif ! on_ac_power; then
@@ -189,6 +223,8 @@ run_job cbm-toggle bash -c "
 cbm_binary="$HOME/.local/bin/codebase-memory-mcp"
 if (( ! run_gpu )); then
   record cbm-trial SKIP "GPU jobs need --gpu"
+elif [[ "$model_profile" != qwen ]]; then
+  record cbm-trial SKIP "a 27B job; MODEL_PROFILE=qwen runs it"
 elif [[ ! -x "$cbm_binary" ]]; then
   record cbm-trial SKIP "$cbm_binary not installed (build from source: splash/EXTERNAL-2026-11-09.md section 3)"
 elif ! on_ac_power; then
@@ -197,6 +233,41 @@ else
   echo "Defender CPU before cbm-trial: $(defender_cpu 2>/dev/null || echo '?')%" >> "$summary"
   run_job cbm-trial "$STACK_ROOT/splash/tools/cbm_ab.sh" --quick "$out/cbm-trial"
   [[ -f "$out/cbm-trial/summary.md" ]] && { echo; echo "## cbm-trial"; cat "$out/cbm-trial/summary.md"; } >> "$summary"
+fi
+
+# 6. Qwen4 on its own server (MODEL_PROFILE=qwen4, GPU): the doctor, task accuracy (scripts/eval-qwen4-accuracy.sh,
+#    capped at 25 min) and long-context speed (scripts/bench-qwen4-splash.sh, 10-20 min plus up to 20 min waiting for
+#    Defender), on one server start. Takes the GPU lock, starts the server with `scripts/qwen start` (which returns once
+#    it is up) and stops it afterwards. Skipped when a model server is already up: that one is the user's, not stopped.
+qwen4_jobs=(qwen4-doctor qwen4-accuracy qwen4-bench)
+skip_qwen4_jobs() { local job; for job in "${qwen4_jobs[@]}"; do record "$job" SKIP "$1"; done; }
+append_newest_summary() {  # append_newest_summary TITLE RESULTS_PARENT: that folder's newest run's summary.md
+  local newest; newest="$(ls -td "$2"/*/ 2>/dev/null | head -1)"
+  [[ -n "$newest" && -f "$newest/summary.md" ]] && { echo; echo "## $1 (${newest#"$STACK_ROOT/"})"; cat "$newest/summary.md"; } >> "$summary"
+}
+if (( ! run_gpu )); then
+  skip_qwen4_jobs "GPU jobs need --gpu"
+elif [[ "$model_profile" != qwen4 ]]; then
+  skip_qwen4_jobs "Qwen4 jobs; MODEL_PROFILE=qwen4 runs them"
+elif ! on_ac_power; then
+  skip_qwen4_jobs "on battery; GPU measurements need AC power"
+elif bash -c 'source "$1/scripts/dsh-env.sh" >/dev/null 2>&1; model_server_up' _ "$STACK_ROOT"; then
+  skip_qwen4_jobs "a model server is already up (the user's): stop it first with scripts/qwen stop"
+elif ! mkdir /tmp/splash-gpu.lock 2>/dev/null; then
+  skip_qwen4_jobs "GPU lock /tmp/splash-gpu.lock is held"
+else
+  if (cd "$STACK_ROOT" && SPLASH_IDLE_STOP=off scripts/qwen start) > "$out/qwen4-serve.log" 2>&1; then
+    run_job qwen4-doctor "$STACK_ROOT/scripts/doctor.sh"
+    echo "Defender CPU before qwen4-accuracy: $(defender_cpu 2>/dev/null || echo '?')%" >> "$summary"
+    run_job qwen4-accuracy "$STACK_ROOT/scripts/eval-qwen4-accuracy.sh"
+    append_newest_summary qwen4-accuracy "$STACK_ROOT/logs/qwen4/accuracy"
+    run_job qwen4-bench "$STACK_ROOT/scripts/bench-qwen4-splash.sh"
+    append_newest_summary qwen4-bench "$STACK_ROOT/logs/qwen4/bench"
+  else
+    skip_qwen4_jobs "the Qwen4 server did not start (log: qwen4-serve.log)"
+  fi
+  "$STACK_ROOT/scripts/stop.sh" >> "$out/qwen4-serve.log" 2>&1
+  rmdir /tmp/splash-gpu.lock 2>/dev/null
 fi
 
 echo "results: $summary"

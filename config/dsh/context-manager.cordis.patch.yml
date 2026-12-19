@@ -1,0 +1,14 @@
+# Context manager (plugins/dsh-plugin-context-manager, 2026-12-07): pi's elide-before-summarise strategy in dsh's
+# tool-result pruner slot. At the compaction threshold, dsh-compaction-basic asks the pruner first. This service
+# replaces stale tool results (superseded first, then the oldest; never the last 6) with one-line stubs down to 60% of
+# the context, and the LLM summary runs only if that is not enough. scripts/dsh-env.sh adds this layer when
+# DSH_CONTEXT_MANAGER=1 (the default for MODEL_PROFILE=qwen4, whose ~2,000 tok/s prefill makes the one re-prefill per
+# crossing cheap; the 27B keeps the pruner off, qwen.cordis.patch.yml 3c). Web sessions get the same rows through the
+# generated lean-dynamic preset. Each crossing writes one JSON line to logs/context-manager.jsonl.
+- id: tool-result-pruner
+  disabled: true
+- insert:
+    - id: context-manager
+      name: /Users/abdul.rakib/agentMania/dsh-qwen-jev/plugins/dsh-plugin-context-manager/index.mjs
+      config:                     # targetRatio 0.6, minFreeRatio 0.25, keepRecentResults 6, minResultTokens 200: plugin defaults
+        logFile: /Users/abdul.rakib/agentMania/dsh-qwen-jev/logs/context-manager.jsonl

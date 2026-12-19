@@ -6,6 +6,7 @@
 #   qwen stop                  stop the model server: the GPU and its memory are free again (scripts/stop.sh)
 #   qwen start                 start the server and wait until it is ready, nothing else
 # dsh ships no terminal UI (its templates: headless, web, acp, sdk); the web UI is the interactive way in.
+# Another model: MODEL_PROFILE=qwen4 qwen ...  Qwen4-35B-A3B on Splash 1.7.7 (README 35); SPLASH_ENGINE=qwen4-hybrid: turbo-int4
 # Tip: ln -s "$PWD/scripts/qwen" ~/.local/bin/qwen
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -13,7 +14,7 @@ source "$here/../config/stack.env"
 source "$here/lib/system.sh"
 
 case "${1:-}" in
-  -h|--help|help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help|help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   status) exec "$here/status.sh" ;;
   stop) exec "$here/stop.sh" ;;
   start) ensure_model_server; exit ;;

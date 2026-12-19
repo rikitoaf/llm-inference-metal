@@ -38,3 +38,7 @@ splash/splash-dev/
 splash/dev-*/
 # generated presets (scripts/dsh-env.sh writes them at launch)
 dsh-home/presets-generated/
+# Splash 1.7.7: the upstream release tarball unpacked (~495 MB of binaries, sha256-verified; README section 35) and our
+# port's clone (branch turboquant-kv), whose changes are carried by patches/0006-0008
+splash/splash-1.7.7-release/
+splash/splash-qwen4/

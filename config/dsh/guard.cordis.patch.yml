@@ -1,0 +1,27 @@
+# Guard (DSH_GUARD=1, the default; applied by scripts/dsh-env.sh, 2026-12-09): pi-agent's guard and house rules in dsh.
+# The user's words: "db instruction and github instruction ... which we implemented on pi-agent folder i want to enforce
+# in here as well". In the first Qwen4 web session (2026-12-08, SPIP-1091) dsh ran psql 20+ times, including DROP TABLE,
+# DELETE, INSERT and UPDATE on the local database, and ran node scripts against ai2-datahub.rancher-production with
+# nothing asking first. pi blocks both.
+#   1. plugins/dsh-plugin-guard: pi's rules (imported from pi-agent/extensions/guard.ts) before each tool call: pi-db
+#      only, server reads asked once per server, local writes asked per statement, protected pushes refused, other
+#      pushes / fetches / installs asked, ssh/kubectl/gh/remote curl blocked with "write a script for the user".
+#      Decisions: logs/guard.jsonl. Its bin/sandbox-exec (on PATH) adds pi's network and file rules to dsh's sandbox.
+#   2. pi-agent/config/house-rules.md as one more cached system-prompt section (~250 tokens): databases read-only,
+#      never push/merge/rebase/build unless asked, a plan first for risky or multi-repo work, change only what was asked.
+#      The same file pi appends with --append-system-prompt, so one edit changes both harnesses.
+# DSH_GUARD=0 turns both off. The plugin paths must be absolute.
+- insert:
+    - id: guard
+      name: /Users/abdul.rakib/agentMania/dsh-qwen-jev/plugins/dsh-plugin-guard/index.mjs
+      config:
+        piAgentRoot: /Users/abdul.rakib/agentMania/pi-agent
+        logFile: /Users/abdul.rakib/agentMania/dsh-qwen-jev/logs/guard.jsonl
+    - id: guidelines-house-rules
+      name: /Users/abdul.rakib/agentMania/dsh-qwen-jev/plugins/dsh-plugin-guidelines/index.mjs
+      config:
+        rules: [house-rules]
+        ruleDirectory: /Users/abdul.rakib/agentMania/pi-agent/config
+        sectionOrder: 10170
+        isResumeNoticeEnabled: false
+        areCommandsEnabled: false

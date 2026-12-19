@@ -1,0 +1,48 @@
+# dsh patch layer for MODEL_PROFILE=qwen4 (BACKEND=llama: upstream llama-server, scripts/serve-llama-qwen4.sh), applied
+# after qwen.cordis.patch.yml. scripts/dsh-env.sh writes a generated copy whose contextWindow is the running server's
+# n_ctx (GET /props), whose label names QWEN4_QUANT and whose URL follows LLAMA_HOST/LLAMA_PORT. README section 35.
+# A `config` key replaces a row's whole config, so the provider row is restated in full.
+
+# 1. Same provider id and model id (llama-server --alias), pointed at upstream llama-server.
+- id: llm-pi-ai
+  config:
+    providers:
+      llama-local:
+        displayName: llama.cpp upstream Qwen4-35B-A3B + MTP (local)
+        api: openai-completions
+        baseURL: http://127.0.0.1:8080/v1
+        apiKeyEnv: LLAMA_API_KEY            # placeholder; llama-server ignores it, pi-ai requires one
+        reasoning: xhigh                     # default effort when a session picks none (standing decision: xhigh/high)
+        timeoutMs: 900000                    # a cold 100K-token prefill takes minutes
+        streamIdleTimeoutMs: 900000
+        retryPolicy:
+          mode: normal
+          maxRetries: 1
+        compat:
+          supportsDeveloperRole: false       # keep role "system"
+          supportsStore: false
+          maxTokensField: max_tokens
+          # The Qwen4 template reads reasoning_effort (xhigh|high|low|off) and preserve_thinking from its kwargs.
+          # pi-ai's chat-template format sends them in chat_template_kwargs, which upstream llama-server merges over
+          # its --chat-template-kwargs/--reasoning-effort defaults (tools/server/server-common.cpp); enable_thinking
+          # rides along because the server reads it to parse the reply (false for "off": no reasoning to extract).
+          thinkingFormat: chat-template
+          chatTemplateKwargs:
+            reasoning_effort: { $var: thinking.effort }
+            enable_thinking: { $var: thinking.enabled }
+            preserve_thinking: true          # past reasoning stays in the prompt: the cached prefix matches next turn
+          supportsReasoningEffort: false     # no top-level reasoning_effort: the kwargs above carry it
+        models:
+          - id: qwen3.8-27b-local            # shared id (as the swift profile): sessions and tools keep working
+            name: Qwen4 35B-A3B UD-IQ3_XXS (llama.cpp)
+            # Fallback only: scripts/dsh-env.sh writes the running server's n_ctx (else QWEN4_CONTEXT_TOKENS) here.
+            contextWindow: 131072
+            maxTokens: 16384
+            reasoningEfforts:
+              off: 'off'                     # compaction summaries (purpose-effort) and the runaway guard's steer
+              high: high
+              xhigh: xhigh
+
+# 2. JEV is off on upstream llama.cpp: it has no /v1/decision endpoint (the fork's patch 0001).
+- id: jev
+  disabled: true

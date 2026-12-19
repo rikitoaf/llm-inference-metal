@@ -1,0 +1,73 @@
+#!/bin/bash
+# sandbox-exec shim for dsh's guard (plugins/dsh-plugin-guard, 2026-12-09; first on dsh's PATH when DSH_GUARD=1,
+# scripts/dsh-env.sh). dsh's sandbox (dsh-sandbox-local, Seatbelt) calls `sandbox-exec` by name: for each bash tool
+# call it runs `sandbox-exec -p <profile> -- bash -c <command>`. That profile governs files only (writes inside the
+# workspace) and macOS refuses a second sandbox inside it, so this shim appends pi's guard rules
+# (pi-agent/guard/guard-shell) to dsh's profile and execs the real /usr/bin/sandbox-exec:
+#   - network: only this Mac (loopback and local sockets). Servers (databases, ssh, git remotes, registries, APIs) are
+#     unreachable from any command, script or driver (node pg, python, curl ...);
+#   - files: no writes to pi's guard and config, this stack's plugins/config/scripts/harness, dsh's profiles and
+#     settings, ~/.ssh, ~/.config/pi-guard, ~/.gitconfig, ~/.pgpass, the shell rc files or ~/Library/LaunchAgents;
+#     no reads of ~/.ssh, ~/.pgpass, cloud credentials or ~/.config/pi-guard.
+# A command the guard plugin let through with network (an approved push or install, a checked pi-db call) has a
+# one-time ticket named after the SHA-256 of its exact text in $DSH_GUARD_TICKETS: it runs once with the network open
+# and credentials readable; the write rules still apply. A ticket is void after 5 minutes.
+# Only the agent's one-shot `bash -c` calls get the network rules. Anything else (dsh's sandbox probe, the web UI's
+# terminal, which is the user's own) gets the file rules only.
+real=/usr/bin/sandbox-exec
+[[ "${1:-}" == "-p" && $# -ge 2 ]] || exec "$real" "$@"
+profile="$2"
+shift 2
+
+shim_dir="$(cd "$(dirname "$0")" && pwd)"
+stack_root="$(cd "$shim_dir/../../.." && pwd)"
+pi_root="${PI_AGENT_ROOT:-$(cd "$stack_root/../pi-agent" 2>/dev/null && pwd)}"
+dsh_home="${DSH_HOME:-$stack_root/dsh-home}"
+tickets="${DSH_GUARD_TICKETS:-$dsh_home/guard/tickets}"
+H="$HOME"
+
+command_text=""
+[[ "${1:-}" == "--" && "${2:-}" == "bash" && "${3:-}" == "-c" && $# -ge 4 ]] && command_text="$4"
+
+approved=0
+if [[ -n "$command_text" ]]; then
+  key="$(printf '%s' "$command_text" | /usr/bin/shasum -a 256 | /usr/bin/cut -c1-64)"
+  ticket="$tickets/$key"
+  if [[ -f "$ticket" ]]; then
+    age=$(( $(/bin/date +%s) - $(/usr/bin/stat -f %m "$ticket" 2>/dev/null || echo 0) ))
+    /bin/rm -f "$ticket"
+    [[ $age -le 300 ]] && approved=1
+  fi
+fi
+
+q() { printf '"%s"' "${1//\"/\\\"}"; }   # SBPL string
+real_dir() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }   # Seatbelt matches resolved paths
+stack_real="$(real_dir "$stack_root")"
+home_real="$(real_dir "$dsh_home")"
+pi_real="$(real_dir "$pi_root")"
+rules="
+(deny file-write*
+  (subpath $(q "$pi_real/guard")) (subpath $(q "$pi_real/extensions")) (subpath $(q "$pi_real/scripts"))
+  (subpath $(q "$pi_real/config")) (regex $(q "^${pi_real//./[.]}/pi-home[^/]*/[^/]*[.]json$"))
+  (regex $(q "^${pi_real//./[.]}/pi-home[^/]*/bin(/|$)"))
+  (subpath $(q "$stack_real/plugins")) (subpath $(q "$stack_real/config")) (subpath $(q "$stack_real/scripts"))
+  (subpath $(q "$(real_dir "$stack_root/harness")")) (subpath $(q "$home_real/profiles"))
+  (subpath $(q "$home_real/presets-generated")) (subpath $(q "$home_real/guard"))
+  (regex $(q "^${home_real//./[.]}/[^/]*[.]ya?ml$"))
+  (subpath $(q "$H/.ssh")) (subpath $(q "$H/.config/pi-guard")) (literal $(q "$H/.gitconfig"))
+  (literal $(q "$H/.pgpass")) (literal $(q "$H/.zshrc")) (literal $(q "$H/.zprofile")) (literal $(q "$H/.bashrc"))
+  (literal $(q "$H/.bash_profile")) (literal $(q "$H/.profile")) (subpath $(q "$H/Library/LaunchAgents")))"
+if [[ -n "$command_text" && $approved == 1 ]]; then
+  rules+="
+(allow network-outbound)"
+elif [[ -n "$command_text" ]]; then
+  rules+="
+(deny network-outbound)
+(allow network-outbound (remote ip \"localhost:*\"))
+(allow network-outbound (remote unix-socket))
+(deny file-read*
+  (subpath $(q "$H/.ssh")) (literal $(q "$H/.pgpass")) (subpath $(q "$H/.config/pi-guard"))
+  (literal $(q "$H/.aws/credentials")) (literal $(q "$H/.kube/config")) (literal $(q "$H/.netrc"))
+  (literal $(q "$H/.docker/config.json")))"
+fi
+exec "$real" -p "$profile$rules" "$@"

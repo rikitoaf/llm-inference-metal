@@ -1,0 +1,11 @@
+# Calibrated token meter (plugins/dsh-plugin-context-manager/token-meter.mjs, 2026-12-07): dsh's token meter with
+# Qwen4's real text density (digits 1.3 tokens each, other non-ASCII 0.7, other ASCII 3.5 characters a token) in place
+# of a fixed 4 characters a token, which undercounted agent content by up to 45%. Compaction then fires before a big
+# batch of tool results crosses the compaction point instead of after. Round 2's R3 had 30 reads priced at ~121K
+# that were really 211K, and the request spilled to the SSD. scripts/dsh-env.sh adds this layer when
+# DSH_QWEN_TOKEN_METER=1 (the default for MODEL_PROFILE=qwen4).
+- id: token-meter
+  disabled: true
+- insert:
+    - id: qwen-token-meter
+      name: /Users/abdul.rakib/agentMania/dsh-qwen-jev/plugins/dsh-plugin-context-manager/token-meter.mjs

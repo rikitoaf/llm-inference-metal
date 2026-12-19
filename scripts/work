@@ -13,7 +13,7 @@
 #   --full-verify 16 verify rows at every context (default: 8 rows from 64K, +24% tok/s at 68-103K)
 #   --old-prefill the previous prefill attention kernel (default: v2, -8..-14% prompt time at 60-100K)
 #   --compact     compact early, at ~37% of the window (DSH_SHORT_CONTEXT=1). Default: compact at the context
-#                 window minus 10K tokens (DSH_COMPACT_MARGIN), following --max-context
+#                 window minus 16K tokens (DSH_COMPACT_MARGIN), following --max-context
 #   --max-context N   cap the server's context (e.g. 128K) to leave the host memory headroom
 #   --production  splash-src with DFlash2 (the old default)
 # Everything else (server start, idle stop, status) is scripts/qwen. Manual: WORK.md.

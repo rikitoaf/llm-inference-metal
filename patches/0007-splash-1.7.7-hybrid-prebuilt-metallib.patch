@@ -1,0 +1,202 @@
+diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
+index 83e489a..3325579 100644
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -20,6 +20,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <condition_variable>
++#include <cstdlib>
+ #include <cstring>
+ #include <deque>
+ #include <filesystem>
+@@ -188,6 +189,11 @@ constexpr uint32_t hostStepCheckLoads(std::chrono::milliseconds delay) noexcept
+ // The library of host_step_wait, beside the backend's own: built apart, as
+ // its compiler may refuse it (Makefile), and loaded only for awake steps.
+ constexpr std::string_view kHostStepLibrary = "host-step.metallib";
++// The environment variable that makes a runtime-Metal build a hybrid one: the
++// path of an offline-compiled splash.metallib of the same sources (the
++// release's), whose kernels and host-step.metallib the backend takes, so only
++// the functions it lacks (turbo-int4's) are compiled from the build's sources.
++constexpr const char *kPrebuiltMetallibVariable = "SPLASH_PREBUILT_METALLIB";
+ // How long after a spin check that decided nothing (no spin was spinning at
+ // its release, the GPU busy with other work) awake steps check it again.
+ constexpr auto kHostStepSpinRecheck = std::chrono::seconds(10);
+@@ -1425,13 +1431,36 @@ void capture(std::span<const ComputeDispatch> dispatches) {
+     std::shared_ptr<Residency> residency;
+     __strong id<MTLLibrary> library = nil;
+     // A runtime-Metal build's libraries by the functions they define
+-    // (compileKernelSources), in place of `library`.
+-    __strong NSDictionary<NSString *, id<MTLLibrary>> *librariesByFunctionName = nil;
++    // (compileKernelSources), in place of `library`; in a hybrid build only
++    // those of the functions `library` lacks.
++    mutable __strong NSDictionary<NSString *, id<MTLLibrary>> *librariesByFunctionName = nil;
++    // A hybrid runtime-Metal build (kPrebuiltMetallibVariable): `library` is
++    // the prebuilt metallib, prebuiltFunctionNames its functions, and
++    // kernelSourceDirectory the build's own sources, compiled once, at the
++    // first function the metallib lacks; empty otherwise.
++    std::string kernelSourceDirectory;
++    __strong NSSet<NSString *> *prebuiltFunctionNames = nil;
++    mutable std::once_flag kernelSourcesCompiled;
+     // The library that defines function `name`: the metallib, or the
+     // runtime-compiled source library that holds it (nil for none).
+     id<MTLLibrary> libraryDefining(std::string_view name) const {
+-        if (library) return library;
+-        return librariesByFunctionName[checkedNSString(name, "function name")];
++        if (library && kernelSourceDirectory.empty()) return library;
++        NSString *functionName = checkedNSString(name, "function name");
++        if (library && [prebuiltFunctionNames containsObject:functionName]) return library;
++        if (!kernelSourceDirectory.empty())
++            std::call_once(kernelSourcesCompiled, [this] { librariesByFunctionName = compileFunctionsPrebuiltLacks(); });
++        return librariesByFunctionName[functionName];
++    }
++    // The runtime-compiled libraries of a hybrid build's functions that its
++    // prebuilt metallib lacks; macOS caches the compiles, and the libraries
++    // that define none of them are let go.
++    NSDictionary<NSString *, id<MTLLibrary>> *compileFunctionsPrebuiltLacks() const {
++        NSDictionary<NSString *, id<MTLLibrary>> *compiled = compileKernelSources(device, kernelSourceDirectory);
++        NSMutableDictionary<NSString *, id<MTLLibrary>> *lacking = [NSMutableDictionary dictionary];
++        for (NSString *functionName in compiled)
++            if (![prebuiltFunctionNames containsObject:functionName]) lacking[functionName] = compiled[functionName];
++        logLine("Metal compiled ", lacking.count, " functions the prebuilt metallib lacks from ", kernelSourceDirectory);
++        return lacking;
+     }
+     // Looked up for every dispatch when its command is prepared, which the
+     // GPU may be waiting for; a hit allocates nothing. Used only by the
+@@ -2521,16 +2550,32 @@ CommandTicket submitProfiled(std::span<const ComputeDispatch> dispatches,
+                     DISPATCH_QUEUE_SERIAL,
+                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
+ 
+-        // A directory is a runtime-Metal build's kernel sources.
++        // A directory is a runtime-Metal build's kernel sources. With
++        // kPrebuiltMetallibVariable set it is a hybrid one: the kernels come
++        // from that offline-compiled metallib of the same sources, and
++        // host-step.metallib from beside it, and only the functions it lacks
++        // are compiled from the directory, at their first use.
+         BOOL metallibPathIsDirectory = NO;
++        std::string hostStepLibraryNeighbor = metallibPath;
+         if ([[NSFileManager defaultManager] fileExistsAtPath:checkedNSString(metallibPath, "metallib path")
+                                                  isDirectory:&metallibPathIsDirectory] &&
+-            metallibPathIsDirectory)
+-            impl_->librariesByFunctionName = compileKernelSources(impl_->device, metallibPath);
+-        else
++            metallibPathIsDirectory) {
++            const char *prebuiltMetallibPath = std::getenv(kPrebuiltMetallibVariable);
++            if (prebuiltMetallibPath && *prebuiltMetallibPath) {
++                impl_->library = loadLibrary(impl_->device, prebuiltMetallibPath);
++                impl_->prebuiltFunctionNames = [NSSet setWithArray:impl_->library.functionNames];
++                impl_->kernelSourceDirectory = metallibPath;
++                hostStepLibraryNeighbor = prebuiltMetallibPath;
++                logLine("Metal kernels from the prebuilt ", prebuiltMetallibPath, " (",
++                        impl_->prebuiltFunctionNames.count, " functions); those it lacks compile from ", metallibPath);
++            } else {
++                impl_->librariesByFunctionName = compileKernelSources(impl_->device, metallibPath);
++            }
++        } else {
+             impl_->library = loadLibrary(impl_->device, metallibPath);
++        }
+         impl_->hostStepLibraryPath =
+-            std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
++            std::filesystem::path(hostStepLibraryNeighbor).replace_filename(kHostStepLibrary).string();
+         // Ending residency dispatches a kernel built here, so no pipeline or
+         // driver program is compiled when a keep-alive lapses.
+         impl_->residency = std::make_shared<Residency>(
+diff --git a/dev/tests/turboquant/prebuilt_library_probe.mm b/dev/tests/turboquant/prebuilt_library_probe.mm
+new file mode 100644
+index 0000000..a397697
+--- /dev/null
++++ b/dev/tests/turboquant/prebuilt_library_probe.mm
+@@ -0,0 +1,93 @@
++// Compares an offline-compiled metallib (the 1.7.7 release's splash.metallib)
++// with a runtime-Metal build's kernel sources (build/splash.metallib as a
++// directory of flattened .metal files): which functions only the sources
++// define, which only the metallib does, and which sources the hybrid backend
++// (SPLASH_PREBUILT_METALLIB, MetalBackend.mm) compiles at runtime, those that
++// define a function the metallib lacks. With FUNCTION arguments it also builds
++// each one's pipeline from the library the hybrid takes it from. It dispatches
++// nothing on the GPU.
++//
++//   prebuilt_library_probe PREBUILT_METALLIB SOURCE_DIRECTORY [FUNCTION ...]
++//
++// Exits 1 if the metallib defines a function the sources do not (the two
++// differ in more than the sources' additions) or a pipeline fails.
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include <cstdio>
++
++int main(int argumentCount, char **arguments) {
++  @autoreleasepool {
++    if (argumentCount < 3) {
++      std::fprintf(stderr, "usage: prebuilt_library_probe PREBUILT_METALLIB SOURCE_DIRECTORY [FUNCTION ...]\n");
++      return 2;
++    }
++    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++    NSError *error = nil;
++    id<MTLLibrary> prebuiltLibrary = [device newLibraryWithURL:[NSURL fileURLWithPath:@(arguments[1])] error:&error];
++    if (!prebuiltLibrary) {
++      std::fprintf(stderr, "cannot load %s: %s\n", arguments[1], error.localizedDescription.UTF8String);
++      return 1;
++    }
++    NSSet<NSString *> *prebuiltNames = [NSSet setWithArray:prebuiltLibrary.functionNames];
++    NSString *directoryPath = @(arguments[2]);
++    NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directoryPath
++                                                                                       error:&error];
++    NSMutableDictionary<NSString *, id<MTLLibrary>> *librariesByFunctionName = [NSMutableDictionary dictionary];
++    NSMutableSet<NSString *> *sourceNames = [NSMutableSet set];
++    bool anyFailure = false;
++    for (NSString *entry in [entries sortedArrayUsingSelector:@selector(compare:)]) {
++      if (![entry.pathExtension isEqualToString:@"metal"]) continue;
++      NSString *source = [NSString stringWithContentsOfFile:[directoryPath stringByAppendingPathComponent:entry]
++                                                   encoding:NSUTF8StringEncoding
++                                                      error:&error];
++      MTLCompileOptions *options = [MTLCompileOptions new];
++      options.languageVersion = MTLLanguageVersion4_0;
++      id<MTLLibrary> library = source ? [device newLibraryWithSource:source options:options error:&error] : nil;
++      if (!library) {
++        std::printf("FAIL %s: %s\n", entry.UTF8String, error.localizedDescription.UTF8String);
++        anyFailure = true;
++        continue;
++      }
++      unsigned long missingFromPrebuilt = 0;
++      for (NSString *functionName in library.functionNames) {
++        [sourceNames addObject:functionName];
++        if (![prebuiltNames containsObject:functionName]) {
++          ++missingFromPrebuilt;
++          librariesByFunctionName[functionName] = library;
++        }
++      }
++      if (missingFromPrebuilt)
++        std::printf("runtime-compiled by the hybrid: %-40s %lu of %lu functions not in the metallib\n",
++                    entry.UTF8String, missingFromPrebuilt, static_cast<unsigned long>(library.functionNames.count));
++    }
++    NSArray<NSString *> *onlyInSources = [[librariesByFunctionName allKeys] sortedArrayUsingSelector:@selector(compare:)];
++    NSMutableArray<NSString *> *onlyInPrebuilt = [NSMutableArray array];
++    for (NSString *functionName in prebuiltNames)
++      if (![sourceNames containsObject:functionName]) [onlyInPrebuilt addObject:functionName];
++    std::printf("metallib %lu functions, sources %lu, only in sources %lu, only in metallib %lu\n",
++                static_cast<unsigned long>(prebuiltNames.count), static_cast<unsigned long>(sourceNames.count),
++                static_cast<unsigned long>(onlyInSources.count), static_cast<unsigned long>(onlyInPrebuilt.count));
++    for (NSString *functionName in onlyInSources) std::printf("  only in sources:  %s\n", functionName.UTF8String);
++    for (NSString *functionName in [onlyInPrebuilt sortedArrayUsingSelector:@selector(compare:)])
++      std::printf("  only in metallib: %s\n", functionName.UTF8String);
++    if (onlyInPrebuilt.count) anyFailure = true;
++    for (int index = 3; index < argumentCount; ++index) {
++      NSString *functionName = @(arguments[index]);
++      id<MTLLibrary> library =
++          [prebuiltNames containsObject:functionName] ? prebuiltLibrary : librariesByFunctionName[functionName];
++      id<MTLFunction> function = [library newFunctionWithName:functionName];
++      id<MTLComputePipelineState> pipeline =
++          function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
++      if (!pipeline) {
++        std::printf("PIPELINE FAIL %s\n", arguments[index]);
++        anyFailure = true;
++        continue;
++      }
++      std::printf("pipeline OK %-56s from %s\n", arguments[index],
++                  library == prebuiltLibrary ? "metallib" : "runtime sources");
++    }
++    std::printf("RESULT: %s\n", anyFailure ? "FAIL" : "PASS");
++    return anyFailure ? 1 : 0;
++  }
++}
