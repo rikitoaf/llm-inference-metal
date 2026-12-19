@@ -1,0 +1,57 @@
+teacher-logits: take --kv-format turbo-int4 (Splash 1.7.7 turboquant-kv branch, splash/splash-qwen4).
+
+The KV-format KL measurement (scripts/kl-qwen4-kv.sh) runs the same token ids through bf16, int8 and turbo-int4
+pages; upstream's tool parses only int8|bf16. Apply: git -C splash/splash-qwen4 apply ../../patches/splash-1.7.7-teacher-logits-turbo-int4.patch
+
+--- a/dev/benchmarks/teacher_logits.mm
++++ b/dev/benchmarks/teacher_logits.mm
+@@ -2,7 +2,7 @@
+ // parity checks against another engine fed the same token ids.
+ //
+ //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
+-//                  [--kv-format int8|bf16] [--state-format fp32|bf16] [--activations auto|bf16]
++//                  [--kv-format int8|bf16|turbo-int4] [--state-format fp32|bf16] [--activations auto|bf16]
+ //                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
+ //                  [--draft yes] [--captured-rows FILE]
+ //
+@@ -268,7 +268,7 @@
+     try {
+       if (argc < 5) {
+         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
+-                     "[--window END:ROWS...] [--kv-format int8|bf16] [--state-format fp32|bf16] "
++                     "[--window END:ROWS...] [--kv-format int8|bf16|turbo-int4] [--state-format fp32|bf16] "
+                      "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                      "[--captures yes] "
+                      "[--draft yes] [--captured-rows FILE]\n";
+@@ -296,9 +296,11 @@
+           (option == "--captures" ? captures : draft) = true;
+         }
+         else if (option == "--kv-format") {
+-          if (value != "int8" && value != "bf16")
+-            throw std::invalid_argument("--kv-format takes int8 or bf16");
+-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
++          if (value != "int8" && value != "bf16" && value != "turbo-int4")
++            throw std::invalid_argument("--kv-format takes int8, bf16 or turbo-int4");
++          format = value == "int8"   ? kv::Format::Int8
++                   : value == "bf16" ? kv::Format::BFloat16
++                                     : kv::Format::TurboInt4;
+         } else if (option == "--state-format") {
+           if (value != "fp32" && value != "bf16")
+             throw std::invalid_argument("--state-format takes fp32 or bf16");
+@@ -334,6 +336,7 @@
+       // The longest window's rows and its last cycle's, every page of their
+       // blocks (kv::Layout::blockPages), in whole extents.
+       const kv::Layout kvLayout = model.targetKvLayout(format);
++      require(kvLayout.valid(), "the model's KV layout cannot take " + std::string(kv::formatName(format)));
+       const uint32_t extentPages = kvLayout.maximumExtentPages();
+       const uint32_t lanePages = (lastEnd + kRows + kv::kPageTokens - 1) / kv::kPageTokens;
+       const uint32_t pageCount = (lanePages * kvLayout.blockPages() + extentPages - 1) / extentPages * extentPages;
+@@ -362,7 +365,7 @@
+         for (uint32_t page = 0; page < lanePages; ++page)
+           windowTables[table].push_back(page + (table + 1) * lanePages);
+       std::printf("device %s, %s KV, %s state, %zu ids\n", backend.capabilities().deviceName.c_str(),
+-                  format == kv::Format::Int8 ? "int8" : "bf16", std::string(ops::formatName(stateFormat)).c_str(),
++                  std::string(kv::formatName(format)).c_str(), std::string(ops::formatName(stateFormat)).c_str(),
+                   tokens.size());
+       // The rows its draft reads in place of its target's, as bf16.
+       const uint32_t rowWidth = model.draft.layout.targetHiddenSize();

@@ -1,0 +1,2706 @@
+diff --git a/Makefile b/Makefile
+index 2a63b12..e9d6150 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,28 @@
+ XCRUN := xcrun
++# An Xcode whose license nobody has accepted yet (sudo xcodebuild -license)
++# refuses every xcrun tool while xcode-select names it, /usr/bin/make and git
++# included: run make with DEVELOPER_DIR=/Library/Developer/CommandLineTools.
++# The Command Line Tools build the engine, and the kernels then compile at
++# runtime (RUNTIME_METAL below). A make that starts without that falls back
++# to them here; an explicit DEVELOPER_DIR is kept as given.
++ifeq ($(origin DEVELOPER_DIR),undefined)
++ifneq ($(shell $(XCRUN) -sdk macosx -f clang++ >/dev/null 2>&1 || echo refused),)
++ifneq ($(wildcard /Library/Developer/CommandLineTools/usr/bin/clang++),)
++export DEVELOPER_DIR := /Library/Developer/CommandLineTools
++endif
++endif
++endif
+ CXX := $(XCRUN) -sdk macosx clang++
+ METAL := $(XCRUN) -sdk macosx metal
+ METALLIB := $(XCRUN) -sdk macosx metallib
++# Without Xcode's offline Metal compiler (Command Line Tools only), the kernel
++# "library" is built as a directory of flattened sources
++# (dev/tools/flatten_metal.py) that MetalBackend compiles with the system's
++# runtime Metal compiler at startup. RUNTIME_METAL=0 forces the offline
++# metallib, 1 the runtime sources; by default it follows whether `xcrun -f
++# metal` finds a compiler, so DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
++# selects Xcode's offline build without xcode-select.
++RUNTIME_METAL ?= $(if $(shell $(XCRUN) -sdk macosx -f metal 2>/dev/null),0,1)
+ AR := $(XCRUN) -sdk macosx ar
+ SYSTEM_NAME := $(shell uname -s)
+ SYSTEM_ARCH := $(shell uname -m)
+@@ -105,7 +126,7 @@ platform-check:
+ 		echo "error: Xcode with Metal tools is required" >&2; \
+ 		exit 1; \
+ 	}
+-	@for tool in clang++ metal metallib; do \
++	@for tool in clang++ $(if $(filter 1,$(RUNTIME_METAL)),,metal metallib); do \
+ 		"$(XCRUN)" -sdk macosx -f "$$tool" >/dev/null 2>&1 || { \
+ 			echo "error: Xcode with Metal tools is required (missing $$tool)" >&2; \
+ 			exit 1; \
+@@ -197,12 +218,24 @@ $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
+ 	@mkdir -p $(dir $@)
+ 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
+ 
++ifeq ($(RUNTIME_METAL),1)
++$(LIB): $(PRODUCTION_KERNEL_SOURCES) $(KERNEL_HEADERS) dev/tools/flatten_metal.py | $(BUILD)
++	rm -rf $@
++	$(RUN_CONFIGURED) $(BUILD_ID_PYTHON) dev/tools/flatten_metal.py runtime --all $@
++
++# host_step.metal reaches a memory scope through Metal's internals, which the
++# runtime compiler is not asked to accept: awake host steps run as plain ones.
++$(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
++	@echo "note: RUNTIME_METAL=1 builds no $@; awake host steps will run as plain ones" >&2
++else
+ $(LIB): $(PRODUCTION_AIRS)
++	rm -rf $@
+ 	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
+ 
+ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
+ 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) $< -o $@ || { rm -f $@; \
+ 		echo "warning: Metal did not build $@; awake host steps will run as plain ones" >&2; }
++endif
+ 
+ ENGINE_BUILD := $(BUILD)/engine
+ ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
+@@ -225,7 +258,7 @@ CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
+ 	| shasum -a 256 | cut -c1-16)
+ METAL_CONFIG_DIGEST := $(shell printf '%s\0' $(BUILD_RULES_DIGEST) \
+ 	$(call shell-quote,$(METAL)) $(call shell-quote,$(PROD_METALFLAGS)) \
+-	$(call shell-quote,$(METALLIB)) | shasum -a 256 | cut -c1-16)
++	$(call shell-quote,$(METALLIB)) RUNTIME_METAL=$(RUNTIME_METAL) | shasum -a 256 | cut -c1-16)
+ RUN_CONFIGURED = $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) record \
+ 	--output $(call shell-quote,$@) --config $(BUILD_CONFIG) --
+ BUILD_INPUTS = $(filter-out force-build-config,$^)
+diff --git a/TURBOQUANT-1.7.md b/TURBOQUANT-1.7.md
+new file mode 100644
+index 0000000..b90bcd1
+--- /dev/null
++++ b/TURBOQUANT-1.7.md
+@@ -0,0 +1,396 @@
++# turbo-int4 KV cache in Splash 1.7.7 (port from our 1.2.1 TurboQuant work)
++
++Branch `turboquant-kv` of `splash/splash-qwen4` (upstream tag 1.7.7, commit 26e237f).
++Target: Qwen4-35B-A3B (arch qwen4exp, UD-IQ3_XXS GGUF) with `--kv-format turbo-int4`, a ~4-bit KV
++cache close to int8 quality (kernel test on random K/V: attention cosine to exact 0.989 mean, int8
++0.9997), so that `--expert-memory auto` keeps more routed experts resident. Qwen4's KV is small
++(~10.8 KB a token at int8): turbo-int4 frees ~0.75 GB at 147K resident tokens (section 4).
++
++Sources of the port: `splash/TURBOQUANT.md` (sections 3, 4, 6-8, 10, 11), `splash/TURBOQUANT_PLAN.md`,
++`patches/0003-splash-turboquant-kv-and-runtime-metal.patch`, our 1.2.1 tree `splash/splash-src`
++(read only).
++
++---
++
++## 1. KV path map of 1.7.7 for Qwen4 (file:line at 26e237f)
++
++### Format enum and options
++- `runtime/ops/PagedKv.hpp:19` `enum class Format { Int8 = 1, BFloat16 = 2 }`; `validFormat` :21,
++  `formatName` :25, `storageFormatName(format, valuesTokenMajor)` :33.
++- CLI: `runtime/engine/NativeArguments.cpp:136-139` (`--kv-format` accepts only int8 / bf16),
++  usage string `runtime/main.mm:150`, Python front end `server/serve_options.py:681-688`
++  (`choices=("int8", "bf16")`), default `RuntimeResources.hpp:110` and `NativeArguments.hpp:57`.
++- `/status`: `runtime/engine/Status.cpp:434-435` (quantization / scale_type by format).
++- Kernel-name format token: `runtime/ops/AttentionPlanning.hpp:26` `kernelFormat()` -> "bf16" or
++  "q8" (everything not bf16 is "q8"!). Used by `PagedAttention.cpp:118` (commit), :278-279 (split,
++  located split), :341 (q/k projection + store), and by `RelativeAttention.cpp:64,177,274`.
++- The App's preferences (`app/Sources/Splash/Preferences.swift:465`) only offer bf16; not touched.
++
++### Page and extent geometry
++- `PagedKv.hpp:170` `struct Layout`: attentionLayers, kvHeads, headDimension, format,
++  `indexDimension` (block index plane), `valuesTokenMajor`, window fields, `reads`
++  (`Reads::EveryPage` = dense page loop, `Reads::SelectedBlocks` = block-sparse).
++  - `valid()` :198 (SelectedBlocks requires token-major values; an index only for SelectedBlocks).
++  - `elementsPerScale` :257, `dataBytesPerLayerPage` :267 (`elements * (Int8 ? 1 : 2)`),
++    `scaleBytesPerLayerPage` :270 (fp32 per (token, head) for Int8), `bytesPerLayerPage`
++    = 2 x (data + scale), `indexBytesPerLayerPage` (bf16 pooled keys per 4-token block).
++  - `spillable()` :299 (SelectedBlocks + index + 8 blocks of 4 tokens per 32-token page).
++  - `extentAlignmentPages()` :308: lcm over data, scale and index regions so every region is 64 KiB
++    aligned. With 2 KV heads: int8 = 256 pages (scales are the constraint), turbo-int4 also 256.
++- 1.2.1 -> 1.7.7: K and V still share ONE data size and ONE scale size per layer page. Our 0003
++  generalization to four sizes (`SplashKvPageGeometry`, `splash_kv_geometry_offset`) was needed
++  only for `turbo` (K4/V3). **turbo-int4 needs none of it**: data = elements / 2, scales = int8's.
++- Kernel side: `runtime/metal/abi/KvExtent.h:80` `splash_kv_offset(extent_pages, data_bytes,
++  scale_bytes, layer, tensor, index)`; regions [K][K scales][V][V scales] per layer;
++  `splash_kv_layer` :101. `kernels/common/kv_paging.h:20-41` element indices (token-major keys,
++  values token-major or dimension-major by template flag). `kernels/common/kv_extent.h:26`
++  `SplashKvPageBytes<KVHeads, HeadDim, CacheElement>` (Data, Scale, Quantized = int8),
++  :42 `SplashKvAddressing` -> `SplashKvPageTensors<CacheElement>` {keys, values, key_scales,
++  value_scales} typed `device CacheElement *`.
++
++### Store kernels (prefill, decode, DFlash2 verify rows: one path)
++- 1.7.7 has NO separate store dispatch. The q/k norm + partial RoPE + query staging + K/V store are
++  one kernel: `kernels/common/attention_qkv_prepare.h:26` `full_qkv_storage_phase` (threadgroup of
++  HeadDim = 256 threads per (head, row, sequence); a K-head threadgroup stores its K row and the V
++  row of the same index) -> `kernels/common/attention_store.h:63` `splash_store_kv_slot`
++  (int8: absmax/127 per row and head, scale at `dimension == 0`; bf16: bits).
++- Instances: `kernels/shared/attention_qkv.metal:72-82`; Qwen4-35B-A3B uses
++  `attention_q8_qkv_kv2_g8_vt_f32` (16 query heads, 2 KV heads, 256 dims, 32 RoPE pairs = partial
++  RoPE 64, gated, F32 norms, token-major values).
++- Prefill chunks and decode/verify steps both go through `QwenTarget::addAttention`
++  (`runtime/model/QwenTarget.cpp:318` addProjection, :363 addAttention). A verify step's rows are
++  stored at their own slots; after acceptance `PagedAttention::addPathCommit`
++  (`PagedAttention.cpp` end; `kernels/common/kv_path_commit.h:22`) moves the accepted path's rows
++  per dimension (int8 copies the scales at dimension 0). Kernel `attention_q8_commit_kv2_vt`
++  (`kernels/shared/kv_path_commit.metal:14`).
++- The 1.2.1 store (`paged_store_row.h`, one threadgroup per (token, head, tensor)) does not exist in
++  1.7.7; our 0003 store hunks do not apply.
++
++### Block-sparse attention kernels
++- Qwen4's layout is `Reads::SelectedBlocks`, so ALL its attention (dense-history rows too) runs the
++  sparse kernels: `kernels/shared/sparse_attention.metal:225-228`
++  (`attention_{q8,bf16}_sparse[_located]_kv2_g8_vt`), reduce :284 `attention_sparse_reduce_kv2_g8_vt`
++  (+ `_table16`), format-independent today. A tile without a list attends every block of its history.
++- Tile: `kernels/common/sparse_attention_tile.h:244` `splash_sparse_attention_tile`: per step it
++  gathers 8 blocks (int8; 4 for bf16) of keys into a threadgroup stage `[32 tokens][256]`
++  (`splash_sparse_gather` :112, 16-byte copies), MPP QK (`matmul2d` on threadgroup tensors), the
++  softmax lane :144 applies int8 key scales to scores and value scales to probabilities, then the
++  values replace the keys in the stage and MPP PV accumulates. Scratch :83.
++- Reduce: `splash_attention_combine_splits` (`kernels/common/paged_attention_tile.h:540`, returns
++  bfloat) then `splash_attention_output_row` (`kernels/common/attention_gate.h:19`), which applies
++  the sigmoid gate per dimension (so the inverse rotation must come before the gate).
++- The dense page loop (`kernels/shared/paged_attention.metal`, `paged_attention_tile.h:373`) is not
++  used by Qwen4.
++- 1.2.1 -> 1.7.7: in 1.2.1 MPP read int4 pages straight from device memory; 1.7.7's sparse tile
++  stages blocks through threadgroup memory, so our 0003 tile (`splash_paged_attention_turbo_int4_tile`)
++  does not apply; the int4 decode moves into the gather.
++
++### Block indexer
++- `runtime/ops/BlockIndexer.hpp:1-60`, `kernels/shared/block_indexer.metal`: it projects its own
++  queries/keys (its own head of `BLOCK_INDEXER_DIMENSION`), pools a bf16 key per 4-token block into
++  the page's **index plane** (`indexer_block_key` :50 via index tables, `PageStorage::indexOffset`),
++  and scores against that. It never reads the main K/V pages. -> **no change for turbo-int4.**
++  Its pending raw keys live in the state (`QwenTargetDimensions::indexerPendingBytes`).
++
++### SSD tier and persistent-cache namespace
++- `runtime/ops/KvSlotFormat.hpp/.cpp`: spillable layouts use slot version 1: index, then one
++  record per (layer, 4-token block) holding that block's run of every tensor slab per head
++  (`visitRecord` :47, run = slab / (heads x 8)). Pure byte permutation from Layout sizes, needs only
++  token-major whole-byte rows -> works unchanged for int4 (record 2,112 B, pitch 4 KiB vs int8's
++  4,160 B / 8 KiB with `kSlotReadAlignmentBytes = 4 KiB`, `runtime/Checked.hpp:70`).
++- Namespace: `runtime/engine/RuntimeResources.mm:581` `persistentCacheNamespace` digests
++  `kv::formatName(kv.format)` (:590), so a `turbo-int4` cache can never be read as int8. We add a
++  turbo-int4-only revision token (int8's canonical text unchanged). `kPersistentCacheFormat = 2` :69.
++- Hot block cache (`model/KvBlockCache.cpp`), history stream (`model/KvHistoryStream.cpp`),
++  stage kernel (`kernels/shared/kv_stage.metal`, byte copy by data/scale bytes) are generic.
++
++### State lanes, park / retain, page copies
++- `ExtentStorage::copyPages` / `clearPages` (`PagedKv.hpp:105-109`) and `PageStorage::spans`
++  (`ops/PageStorage.cpp:40,234,251,276`) work in Layout byte sizes: format-agnostic.
++- The only kernel-level row copy is the path commit (above): it copies per element -> needs an int4
++  variant (128 bytes per row).
++- Verified while implementing: `engine/StateCache.cpp`, `KvPool.cpp`, `KvCache.cpp`, `KvPageTier.cpp` hold no
++  int8 or element-size assumption (no format use at all); `model/KvBlockCache.cpp` and
++  `KvHistoryStream.cpp` take sizes from the slot format (Layout byte sizes).
++
++### DFlash2 drafter
++- Its kernels (`kernels/decode/draft.metal`, `prefill/draft_context.metal`) do not touch KV pages
++  (grep for `SplashKvAddressing/SplashKvPage` finds none): no change.
++
++## 2. Design
++
++### What turbo-int4 stores (unchanged from 1.2.1, cache revision r2)
++Per (token, KV head) row of keys and of values, after RoPE (partial RoPE 64 of 256 dims for Qwen4):
++1. rotate the whole 256-wide head vector by R = S2 H256 S1 (normalized Walsh-Hadamard, random
++   signs from Python `random.Random(250419874)`, the same constants as 1.2.1's `turbo_kv.h`);
++2. step = min(2.7 rms(r), max|r|) / 8, signed so the larger-magnitude side gets code -8;
++   codes = clamp(rint(r / step), -8, 7) (all 16 int4 codes);
++3. scale = sum(r c) / sum(c c) (least-squares refit), fp32, where int8 keeps its scale;
++4. pack two codes per byte, element 2i in the low nibble of byte i (MPP's int4b order), 128 B per
++   row, token-major for keys AND values (Qwen4's sparse layout is token-major anyway).
++Decode is `code x scale`, the int8 decode with smaller codes. Because the store math and packing
++are 1.2.1's bit for bit, our NumPy reference (`splash/tools/turbo_int4_test.py`) applies as is.
++
++### How it rides on the int8 layout
++- `kv::Format::TurboInt4 = 4`, name `turbo-int4`. `Layout::dataBytesPerLayerPage()` = elements / 2;
++  scales = int8's (fp32 per token and head); `bytesPerLayerPage` = 2 x (data + scale).
++  Qwen4-35B-A3B (10 attention layers, 2 KV heads x 256): int8 page = 10 x 2 x (16,384 + 256) =
++  332,800 B + index; turbo-int4 = 10 x 2 x (8,192 + 256) = 168,960 B + index (0.51x of K/V).
++- Extent alignment stays 256 pages (scales are the constraint). The four-region layout,
++  `splash_kv_offset`, the SSD slot format v1 (byte permutation by Layout sizes), the hot block
++  cache, the history stream, the stage kernel, page copies and clears are all byte-generic and
++  stay untouched.
++- `Layout::valid()` accepts TurboInt4 only with headDimension 256, `Reads::SelectedBlocks` and
++  token-major values (the Qwen4 families). Start refuses other models with a clear message
++  (RuntimeResources::create) instead of a missing-kernel error later.
++- Kernel side: a tag type `SplashTurboInt4Kv` is the CacheElement of turbo-int4 pages, and a
++  traits struct `SplashKvStorage<CacheElement>` gives each format's storage unit (int8_t, bfloat,
++  or uchar holding 2 elements), whether it has scales, and the element its threadgroup stage holds
++  (int8_t for turbo-int4). `SplashKvPageBytes` / `SplashKvAddressing` use it; for int8 and bf16
++  every expression reduces to today's (unit = CacheElement, 1 element per unit), so int8 kernels
++  are textually and numerically unchanged.
++
++### Where the rotations go (all fused into existing dispatches: no new kernels in the graph)
++- **K and V on store**: in `splash_store_kv_slot` (`attention_store.h`), called from the fused q/k
++  prepare kernel after norm + RoPE. The 256 threads stage key and value in threadgroup memory,
++  simdgroup 0 rotates/quantizes/packs the key row and simdgroup 1 the value row in parallel.
++  Rotation is after RoPE over the whole 256 dims, as in 1.2.1 (RoPE pairs are positions-dependent;
++  rotating after keeps q.k exact: (Rq).(Rk) = q.k).
++- **Q before attention**: in the same fused prepare kernel, a query head's RoPE'd bf16 row is
++  staged and rotated by simdgroup 0 before it is written to the attention's query staging
++  (1.2.1 rotated the staged bf16 queries in place with a separate kernel; same values, one fewer
++  dispatch per layer).
++- **Output back**: in a turbo-int4 sparse reduce (`attention_turbo_int4_sparse_reduce_kv2_g8_vt`,
++  `_table16`): the split combine yields the float row in the rotated basis, simdgroup 0 applies
++  R^T, then the row goes through the unchanged gate / output-row writer. The gate is elementwise
++  in the original basis, so the inverse rotation must come before it.
++- The attention scale 1/sqrt(256), softmax, masks, sparse lists, splits and partials are unchanged
++  (a rotation preserves dot products; partials are just in the rotated basis).
++
++### Sparse attention tile
++1.7.7 gathers each step's 8 blocks (32 tokens) into a threadgroup stage and runs MPP on it. For
++turbo-int4 the gather reads half the bytes from device memory (16 B = 32 int4 codes per thread) and
++writes them sign-extended as int8 codes into the same int8 stage (SWAR: per byte
++((n ^ 8) + 0x78) ^ 0x80, then a nibble interleave). Everything after the gather is the int8 tile:
++same stage shape, same per-token key/value scales in the softmax, same QK/PV MPP products. So
++turbo-int4 attention halves the K/V bytes each step reads from device memory, at the cost of a few
++ALU ops in the gather and the rotations; for Qwen4 that traffic is small next to the experts'
++(section 4), so no decode speedup is claimed. A native int4 threadgroup stage for
++MPP (`int4b_format`, 16 blocks a step) is a possible later speedup, not needed for correctness.
++
++### Indexer, drafter, other paths
++- The block indexer reads only its own bf16 pooled keys in the index plane: no change.
++- DFlash2 keeps its own cache and never reads target pages: no change.
++- Path commit (accepted-path row moves after verify): a turbo-int4 instance copies 128 bytes
++  per row (threads 0-127) plus the scales.
++- The dense page loop (`paged_attention.metal`) and relative attention get no turbo-int4
++  kernels; Layout::valid() keeps turbo-int4 to the sparse layouts.
++
++### Names, CLI, status, cache identity
++- Kernel format token `turbo_int4` (`kernelFormat()`): `attention_turbo_int4_qkv_kv2_g8_vt_f32`,
++  `attention_turbo_int4_sparse[_located]_kv2_g8_vt`, `attention_turbo_int4_sparse_reduce_kv2_g8_vt`,
++  `attention_turbo_int4_commit_kv2_vt` (and the `_kv2_g12_vt` siblings for Qwen3.8-Flash-Next).
++- `--kv-format int8|bf16|turbo-int4` in NativeArguments, main.mm usage, serve_options.py.
++- `/status`: quantization `turbo_int4_wht256_clipped_least_squares`, scale_type `float32`; cache dtype
++  `turboquant_wht256_int4_f32_scale_per_token_head_k_token_major_v_token_major`.
++- Persistent cache: the namespace already digests `formatName` ("turbo-int4"), so it never shares
++  int8's; a turbo-int4-only line `turbo-int4 r2 wht256 seed 250419874 clip 2.7 ls` records the
++  quantizer revision, int8's canonical text is unchanged (its namespace digest stays bit-identical).
++
++### int8 stays bit-identical
++Every int8 / bf16 code path either is untouched or reduces to the same expression (the combine
++split returns bfloat(float combine), the same arithmetic). Check: the q8 kernels' flattened
++sources before and after must differ only by the added turbo code; and int8 namespace text is
++unchanged.
++
++## 3. Serving Qwen4 with turbo-int4 from this source build (commands for the user; not run here)
++
++Prerequisites, once per machine state:
++
++```sh
++cd ~/agentMania/dsh-qwen-jev
++# The Xcode license is unaccepted, which blocks every /usr/bin shim (make, git, clang, xcrun):
++# use the Command Line Tools (config/stack.env exports this too when the license blocks xcrun).
++export DEVELOPER_DIR=/Library/Developer/CommandLineTools
++# The checkout's Python environment: .venv from a Python 3.12-3.14 on PATH (Homebrew's
++# python3.14 here), pip installing install/requirements.txt (network, one time).
++make -C splash/splash-qwen4 install-environment
++# Engine + kernels. Without Xcode's metal compiler the build is runtime-Metal: build/splash.metallib
++# is a directory of 42 flattened .metal sources that the engine compiles at start (about a minute of
++# CPU on the first start after a kernel change; macOS caches the libraries after that).
++make -C splash/splash-qwen4 -j4 all
++```
++
++Serve (the flags of the release-1.7.7 Qwen4 profile; only the source tree and the KV format
++differ; the launcher re-runs `make all`, a no-op when nothing changed):
++
++```sh
++MODEL_PROFILE=qwen4 SPLASH_SRC=$PWD/splash/splash-qwen4 SPLASH_KV_FORMAT=turbo-int4 scripts/serve-splash.sh
++```
++
++or the launcher directly, without the stack scripts:
++
++```sh
++cd splash/splash-qwen4
++./splash serve --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS --kv-format turbo-int4 \
++  --language-only --no-webui --port 8000 --served-model-name qwen3.8-27b-local \
++  --max-memory 18G --max-context 131072 --max-concurrent-requests 1 --idle-release off \
++  --max-cache-disk 16G --persistent-cache --cache-dir ~/Library/Caches/Splash-1.7/prefix-cache
++```
++
++Checks right after start: `curl -s localhost:8000/status | jq '.kv'` shows format `turbo-int4`,
++quantization `turbo_int4_wht256_clipped_least_squares`, scale_type `float32`. The engine refuses
++turbo-int4 at start for a model whose attention is not block-sparse over 256-wide KV heads.
++The persistent cache keeps a namespace per KV format (plus a turbo-int4 revision line), so int8
++and turbo-int4 prefixes never mix; the shared quota prunes the older one.
++
++## 4. A/B plan: turbo-int4 vs int8 (not run here)
++
++What to expect, from the release server's /status (int8, 2026-12-06): Qwen4-35B-A3B's KV is
++small. A 32-token model page is 10 attention layers x 2 KV heads x 256: int8 353,280 B
++(332,800 B K/V + 20,480 B block index, ~10.8 KB a token); turbo-int4 189,440 B (168,960 + the
++same index, 0.54x). The resident KV capacity of 147,456 tokens is 1.63 GB at int8 and would be
++~0.87 GB at turbo-int4: it frees ~0.75 GB, roughly 500 more expert slots (resident experts ~68% ->
++~73%). The decode expert hit rate is already ~97%, so expect little on decode and at most a small
++prefill gain; turbo-int4 also adds rotations and nibble unpacking to every attention layer. Its
++case is memory (longer context or more experts in 18G), not speed, and the A/B has to show
++whether that buys anything measurable. Accuracy is the risk to check: on random Gaussian K/V the
++kernel test gives turbo-int4 vs exact attention a mean cosine of 0.989 (min 0.972; peaked rows
++~0.994), int8 0.9997.
++
++Same server flags in both arms (the release-1.7.7 Qwen4 profile), same source build (the
++runtime-Metal compile can differ from the release's offline -O3 metallib in a few kernels, so
++the release is a third arm, not the int8 baseline). One server at a time; the bench script
++(needle question, 512 tokens, the scorer reads the reasoning too, 3.7 characters a token) writes
++summary.md, requests.jsonl and status-*.json per run.
++
++```sh
++cd ~/agentMania/dsh-qwen-jev
++export DEVELOPER_DIR=/Library/Developer/CommandLineTools
++scripts/stop.sh                                        # the release server, if it runs
++for kv in int8 turbo-int4; do
++  MODEL_PROFILE=qwen4 SPLASH_SRC=$PWD/splash/splash-qwen4 SPLASH_KV_FORMAT=$kv scripts/serve-splash.sh &
++  until curl -sf localhost:8000/v1/models >/dev/null; do sleep 5; done
++  curl -s localhost:8000/status > logs/qwen4/ab-$kv-status-start.json
++  PROMPT_SIZES=110000,128000 scripts/bench-qwen4-splash.sh     # -> logs/qwen4/bench/<timestamp>/
++  curl -s localhost:8000/status > logs/qwen4/ab-$kv-status-end.json
++  scripts/stop.sh; wait
++done
++# Third arm, the release build at int8 (what runs today): MODEL_PROFILE=qwen4 scripts/serve-splash.sh
++```
++
++Compare, at equal context:
++1. Needle at 110K and 128K: must come back in both arms (the run's summary.md).
++2. Cold prefill tok/s and decode tok/s at 110K and 128K, and the follow-up step's prefill.
++3. Expert residency and memory: `/status` `experts` / `resident`, decode expert hit rate,
++   `memory_actual`, `kv_bytes`, and `maximum_context_tokens` (start each arm once without
++   `--max-context` to see what it would advertise within 18G).
++4. If turbo-int4 shows no gain in 2-3, it is still the option for contexts past what int8 fits;
++   if its needle fails where int8's passes, it stays off for this model.
++
++## Progress
++
++- 2026-12-06: Read TURBOQUANT.md, TURBOQUANT_PLAN.md, 0003 (turbo-int4 store, rotations, tile,
++  rotating reduce, runtime Metal), 1.7.7 docs (sparse attention), PagedKv.hpp, KvExtent.h,
++  kv_extent.h, kv_paging.h, attention_store.h, attention_qkv_prepare.h, attention_qkv.metal,
++  paged_attention.metal, sparse_attention.metal, sparse_attention_tile.h, kv_path_commit.h,
++  kv_stage.metal, AttentionPlanning.hpp, PagedAttention.cpp, KvSlotFormat, RuntimeResources
++  namespace, BlockIndexer. Map above written.
++- Toolchain: no /Applications/Xcode.app, `xcrun -f metal` fails (Command Line Tools only), user
++  not in sudoers -> runtime-Metal path (port from 0003). Xcode path stays available through
++  `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (Makefile auto-detects).
++- Branch `turboquant-kv` created at 26e237f.
++- Next: write the design (section 2), then runtime-Metal build, then the format.
++- Design (section 2) written before code.
++- Runtime-Metal build ported (commit 5ffb346): Makefile `RUNTIME_METAL` (auto from `xcrun -f metal`;
++  `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` selects Xcode's offline build),
++  `dev/tools/flatten_metal.py` (from 0003), `MetalBackend.mm` `compileKernelSources` +
++  `libraryDefining()` (function name -> runtime-compiled library). Host-step library is skipped in
++  runtime mode (upstream's own fallback: awake host steps run as plain ones).
++  `make -j6 all` builds the engine with the Command Line Tools in 52 s under upstream's -Werror.
++  `dev/tests/turboquant/kernel_source_probe.mm`: all 42 unmodified 1.7.7 kernel sources compile with
++  the runtime compiler (58 s serial, no GPU dispatch); the Qwen4 attention pipelines build
++  (q8 sparse split: 21,616 B threadgroup memory).
++- 2026-12-06 ~09:10: **Xcode 27.2 appeared at /Applications/Xcode.app and xcode-select now names it,
++  but its license is not accepted** (needs `sudo xcodebuild -license accept`; the user has no sudo).
++  Every xcrun shim then refuses, including /usr/bin/make, git and python3. Workaround used for all
++  commands: `export DEVELOPER_DIR=/Library/Developer/CommandLineTools`. The Makefile also falls back
++  to the CLT when xcrun refuses (for a make that starts without it). Xcode's `metal` binary exists
++  (Toolchains/XcodeDefault.xctoolchain/usr/bin/metal) but is license-gated, so the build path stays
++  runtime-Metal; once an admin accepts the license, `RUNTIME_METAL=0` (auto) builds the offline
++  metallib with no other change.
++- Kernel side of turbo-int4 written: `kernels/common/turbo_int4_kv.h` (rotation, quantizer, store,
++  unpack, path commit), traits in `kv_extent.h`, fused store + query rotation in
++  `attention_qkv_prepare.h`, int8-stage gather in `sparse_attention_tile.h`, float combine in
++  `paged_attention_tile.h`, entries in `attention_qkv.metal`, `sparse_attention.metal` (split,
++  located split, rotating reduce), `kv_path_commit.metal`. All compile at runtime; turbo sparse split
++  uses the same 21,616 B threadgroup memory as int8's.
++- Host side written: PagedKv.hpp (Format::TurboInt4 = 4, geometry, valid()), kernelFormat
++  "turbo_int4", turbo reduce name, NativeArguments/main.mm/serve_options.py, Status.cpp,
++  persistent-cache namespace line, start-time refusal for non-Qwen4 layouts.
++- 2026-12-06 ~09:15: coordinator confirmed: the Xcode license stays unaccepted (no admin), so the Xcode
++  build path is out; every command here runs with `DEVELOPER_DIR=/Library/Developer/CommandLineTools`
++  and the build is runtime-Metal. A long-context bench runs on the GPU until ~09:30: GPU tests wait
++  for it and stay a few seconds each. Note: the engine rebuild with the host changes (39 s, -j6)
++  ran at ~09:00, during that bench (before I saw it running); it may have perturbed one bench point.
++  The bench also reads this tree's runtime/ sources as prompt text, so its prompts include this
++  branch's uncommitted edits.
++- Engine rebuilt with the host changes: `make -j6 all` exit 0, no warnings (-Werror).
++- Test harness written: `dev/tests/turboquant/turbo_int4_kv_test.mm` (links build/engine/libsplash.a,
++  drives the production encoders: PagedAttention::addProjection / addBlockLists / plan /
++  addAttention / addPathCommit) with modes store, attention, commit, base-bits; NumPy checker next.
++- 2026-12-06 09:29-09:32, after the bench exited (GPU runs of about a second each; the release
++  server stayed up, the tests need a few MB). Harness `build/turboquant/turbo_int4_kv_test`
++  (dev/tests/turboquant/turbo_int4_kv_test.mm) over kernel directories of four flattened sources
++  (`build/turboquant/kernels-branch`, `kernels-base` = 26e237f's), checker
++  `dev/tests/turboquant/turbo_int4_kv_check.py` (NumPy, run with the release's bundled Python 3.13:
++  `.../splash-1.7.7-arm64-macos26/python/bin/python3 -I -B`):
++  - **store: PASS, bit-exact.** Projection (q/k norms, partial RoPE, store, query staging) through
++    `PagedAttention::addProjection`, groups 8 and 12, rows [5,42) and [2045,2053) (page crossing):
++    packed bytes 0 differing of 9,472 / 2,048 per tensor and case, scales within 1.8e-7 (the GPU's
++    sum order), zero K and zero V rows store zero bytes and zero scale, staged queries = bf16 of the
++    NumPy rotation 100% bit-equal; no slot outside the rows and no staged query past them written;
++    header signs equal the 1.2.1 port's (tools/turbo_signs.json).
++  - **attention: PASS.** History stored by the projection in 512-row chunks, then QSA masks ->
++    `addBlockLists` -> sparse split -> reduce (`PagedAttention::plan/addAttention`), BF16 / INT8 /
++    turbo-int4 over the same rows: decode (8 rows after 2,045, 32 splits), prefill (40 rows after
++    1,000, 6 splits), decode group 12. Every stored history byte (1.05 MB of K/V codes per decode case) equals NumPy's.
++    turbo GPU vs attention over its own pages' reconstruction: cosine min 0.99999, max error
++    0.25-0.47% of the largest output (bound 2%). turbo vs exact: cosine mean 0.989, min 0.972,
++    peaked rows 0.993-0.995. int8 vs exact: mean 0.9997, min 0.9991. bf16 vs exact: 1.00000.
++  - **commit: PASS.** `addPathCommit` (turbo-int4, path rows 0,2,4,5,7 after 30 tokens, across a
++    page): moved 128-byte K/V rows and scales, every other pool byte unchanged.
++  - **int8/bf16 bit-identity: PASS.** base-bits mode (int8 and bf16 store + attention of all three
++    cases, every pool byte, staged queries, outputs, plus an int8 path commit: 20,835,840 bytes)
++    is byte-identical between 26e237f's kernels and this branch's (`cmp`). Negative control: the
++    base kernels refuse the turbo store ("missing Metal function").
++  - `kernel_source_probe build/splash.metallib` (the full 42-source directory): every turbo-int4
++    pipeline builds (qkv g8/g12, sparse + located g8/g12, reduce + _table16 g8/g12, commit).
++- Upstream tests updated for the new choice: native_arguments_test (message, golden meaning
++  `turbo_int4`), native_command_golden.txt (`--kv-format turbo-int4` line both parsers read),
++  dev/tests/server/test_serve_options.py (accepted `turbo-int4`, refused `turbo_int4`).
++  `test_serve_options`: 11 tests OK. Whole dev/tests/server: 153 run, 64 errors, all
++  `ModuleNotFoundError: openai` (a dev-only dependency the release Python lacks), no failures.
++- Coordinator's numbers (release /status, int8): KV ~10.8 KB a token, 147,456 resident tokens =
++  1.63 GB; turbo-int4 frees ~0.75 GB (~500 expert slots, 68% -> ~73% resident), decode hit rate
++  already ~97%. Section 4 rewritten to expect little speed and to measure memory/residency and
++  the needle at 110K/128K (`PROMPT_SIZES=110000,128000`).
++- Upstream `make -j4 test-engine-cpu` (59 steps, 8.5 min of build + run, after the bench): **all
++  pass**, failure ledger empty (`native arguments tests passed` with the turbo_int4 golden line,
++  `runtime status tests passed` against the unchanged int8 status goldens, persistent-cache,
++  kv-slot-format, kv-page-tier-host, q8-cpu, execution plans, engine: 526 passed, engine-sim 9).
++- `make test-turboquant` (dev/native.mk) reruns the whole GPU check in ~9 s: builds the harness,
++  flattens the four kernel sources of this tree and of `TURBOQUANT_BASE` (26e237f, via
++  git archive), runs store/attention/commit, the NumPy checks, and the base-bits `cmp`. Needs a
++  NumPy Python: `make test-turboquant TURBOQUANT_PYTHON="<release>/python/bin/python3 -I -B"`.
++  Passed end to end at 09:38.
++- Test commands without Xcode (all with DEVELOPER_DIR=/Library/Developer/CommandLineTools):
++  `make -j6 all`, `make -j4 test-engine-cpu`, `make test-turboquant TURBOQUANT_PYTHON=...`,
++  `build/turboquant/kernel_source_probe build/splash.metallib <function>...`. The upstream Metal
++  suites (`test-engine-metal`) need offline-compiled test metallibs, so they stay out until the
++  Xcode license is accepted.
++- 09:41: committed on `turboquant-kv` (on top of 5ffb346, the runtime-Metal build) and exported
++  `patches/0006-splash-1.7.7-turbo-int4-kv.patch` = `git diff 26e237f HEAD` (29 files; covers the
++  runtime-Metal build of 0003 too). Check: applied to 26e237f's tree in a scratch index it gives
++  the branch's tree exactly. Not done here (by the rules): serving the model, the A/B benchmark.
++  Next step for the user: sections 3 and 4.
+diff --git a/dev/native.mk b/dev/native.mk
+index 72c5950..d3e4c5b 100644
+--- a/dev/native.mk
++++ b/dev/native.mk
+@@ -1171,3 +1171,42 @@ test-sanitizers-metal:
+ 		$(METAL_TSAN_BUILD)/engine-tests/metal-backend.metallib
+ 	$(METAL_TSAN_TEST_ENV) $(METAL_TSAN_BUILD)/engine-tests/metal-backend \
+ 		$(METAL_TSAN_BUILD)/engine-tests/metal-backend.metallib --filter behaviour/
++
++# turbo-int4 KV (TURBOQUANT-1.7.md): the production encoders over Qwen4's attention geometries
++# against a NumPy reference (dev/tests/turboquant), and the INT8 and BF16 paths byte for byte
++# against the base revision's kernels. The kernels compile at runtime from four flattened
++# sources, so this runs without Xcode's metal compiler; each GPU run takes about a second.
++# TURBOQUANT_PYTHON must import NumPy.
++TURBOQUANT_PYTHON ?= python3
++TURBOQUANT_BASE ?= 26e237f
++TURBOQUANT_BUILD := $(BUILD)/turboquant
++TURBOQUANT_TEST := $(TURBOQUANT_BUILD)/turbo_int4_kv_test
++TURBOQUANT_KERNELS := attention_qkv sparse_attention kv_path_commit residency
++
++$(TURBOQUANT_TEST): dev/tests/turboquant/turbo_int4_kv_test.mm $(ENGINE_LIBRARY)
++	@mkdir -p $(@D)
++	$(CXX) $(ENGINE_TEST_CXXFLAGS) -Idev/tests/engine -fobjc-arc $< $(ENGINE_LIBRARY) $(ENGINE_LINKFLAGS) -o $@
++
++.PHONY: test-turboquant
++test-turboquant: $(TURBOQUANT_TEST)
++	rm -rf $(TURBOQUANT_BUILD)/kernels-branch $(TURBOQUANT_BUILD)/kernels-base \
++		$(TURBOQUANT_BUILD)/base-runtime $(TURBOQUANT_BUILD)/out
++	mkdir -p $(TURBOQUANT_BUILD)/kernels-branch $(TURBOQUANT_BUILD)/kernels-base \
++		$(TURBOQUANT_BUILD)/base-runtime $(TURBOQUANT_BUILD)/out/branch $(TURBOQUANT_BUILD)/out/base
++	git archive $(TURBOQUANT_BASE) runtime/metal | tar -x -C $(TURBOQUANT_BUILD)/base-runtime
++	for kernel in $(TURBOQUANT_KERNELS); do \
++		python3 dev/tools/flatten_metal.py runtime runtime/metal/kernels/shared/$$kernel.metal \
++			> $(TURBOQUANT_BUILD)/kernels-branch/shared__$$kernel.metal && \
++		python3 dev/tools/flatten_metal.py $(TURBOQUANT_BUILD)/base-runtime/runtime \
++			$(TURBOQUANT_BUILD)/base-runtime/runtime/metal/kernels/shared/$$kernel.metal \
++			> $(TURBOQUANT_BUILD)/kernels-base/shared__$$kernel.metal || exit 1; \
++	done
++	for mode in store attention commit; do \
++		$(TURBOQUANT_TEST) $(TURBOQUANT_BUILD)/kernels-branch $(TURBOQUANT_BUILD)/out/branch $$mode || exit 1; \
++	done
++	$(TURBOQUANT_PYTHON) dev/tests/turboquant/turbo_int4_kv_check.py $(TURBOQUANT_BUILD)/out/branch store
++	$(TURBOQUANT_PYTHON) dev/tests/turboquant/turbo_int4_kv_check.py $(TURBOQUANT_BUILD)/out/branch attention
++	$(TURBOQUANT_TEST) $(TURBOQUANT_BUILD)/kernels-branch $(TURBOQUANT_BUILD)/out/branch base-bits
++	$(TURBOQUANT_TEST) $(TURBOQUANT_BUILD)/kernels-base $(TURBOQUANT_BUILD)/out/base base-bits
++	cmp $(TURBOQUANT_BUILD)/out/base/base_bits.bin $(TURBOQUANT_BUILD)/out/branch/base_bits.bin
++	@echo "test-turboquant: PASS (store bit-exact, attention, commit, INT8/BF16 identical to $(TURBOQUANT_BASE))"
+diff --git a/dev/tests/engine/native_arguments_test.cpp b/dev/tests/engine/native_arguments_test.cpp
+index a05b81f..5b32cd0 100644
+--- a/dev/tests/engine/native_arguments_test.cpp
++++ b/dev/tests/engine/native_arguments_test.cpp
+@@ -128,6 +128,7 @@ void testServerCommandLines(const char *path) {
+          read.cacheRoot = "/srv/cache";
+        }},
+       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
++      {"turbo_int4", [](NativeArguments &read) { read.kvFormat = kv::Format::TurboInt4; }},
+       {"disk_bf16",
+        [](NativeArguments &read) {
+          read.maxCacheDisk = {.bytes = 5 * kGiB};
+@@ -291,9 +292,9 @@ void testRefusals() {
+             "the engine read a command line it must refuse");
+   };
+   refuses({"auto", "auto", "--kv-format", "fp16"},
+-          "--kv-format requires int8 or bf16");
++          "--kv-format requires int8, bf16 or turbo-int4");
+   // An option's missing value fails its check.
+-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8 or bf16");
++  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16 or turbo-int4");
+   refuses({"auto", "auto", "--state-format", "fp16"},
+           "--state-format requires fp32 or bf16");
+   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
+diff --git a/dev/tests/engine/native_command_golden.txt b/dev/tests/engine/native_command_golden.txt
+index 09737fb..2991cf1 100644
+--- a/dev/tests/engine/native_command_golden.txt
++++ b/dev/tests/engine/native_command_golden.txt
+@@ -19,6 +19,7 @@ persistent_auto | --persistent-cache | auto auto --persistent-cache on
+ persistent | --max-cache-disk 5G --persistent-cache | auto auto 5368709120 --persistent-cache on
+ persistent_dir | --max-cache-disk 5G --persistent-cache --cache-dir /srv/cache | auto auto 5368709120 --persistent-cache on --cache-dir /srv/cache
+ bf16 | --kv-format bf16 | auto auto --kv-format bf16
++turbo_int4 | --kv-format turbo-int4 | auto auto --kv-format turbo-int4
+ disk_bf16 | --max-cache-disk 5G --kv-format bf16 | auto auto 5368709120 --kv-format bf16
+ state_bf16 | --state-format bf16 | auto auto --state-format bf16
+ idle_release | --idle-release 30m | auto auto --idle-release 1800.0
+diff --git a/dev/tests/server/test_serve_options.py b/dev/tests/server/test_serve_options.py
+index bf314e6..d71677f 100644
+--- a/dev/tests/server/test_serve_options.py
++++ b/dev/tests/server/test_serve_options.py
+@@ -131,7 +131,9 @@ OPTIONS = {
+         {"original": "original", "auto": "auto"},
+         ("", "q8", "published", "16bit", "bf16"),
+     ),
+-    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
++    "--kv-format": values(
++        "--kv-format", {"int8": "int8", "bf16": "bf16", "turbo-int4": "turbo-int4"}, ("fp16", "turbo_int4")
++    ),
+     "--state-format": values(
+         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
+     ),
+diff --git a/dev/tests/turboquant/kernel_source_probe.mm b/dev/tests/turboquant/kernel_source_probe.mm
+new file mode 100644
+index 0000000..b94cb58
+--- /dev/null
++++ b/dev/tests/turboquant/kernel_source_probe.mm
+@@ -0,0 +1,77 @@
++// Compiles a runtime-Metal build's kernel sources (build/splash.metallib as a
++// directory of flattened .metal files, dev/tools/flatten_metal.py) the way
++// MetalBackend's compileKernelSources does, and builds the pipelines of the
++// functions named after it. It dispatches nothing on the GPU.
++//
++//   kernel_source_probe SOURCE_DIRECTORY [FUNCTION ...]
++//
++// Prints one line per source (compile seconds, functions) and per function
++// ("pipeline OK", static threadgroup memory); exits 1 on any failure.
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include <chrono>
++#include <cstdio>
++
++int main(int argumentCount, char **arguments) {
++  @autoreleasepool {
++    if (argumentCount < 2) {
++      std::fprintf(stderr, "usage: kernel_source_probe SOURCE_DIRECTORY [FUNCTION ...]\n");
++      return 2;
++    }
++    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++    NSString *directoryPath = @(arguments[1]);
++    NSError *error = nil;
++    NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directoryPath
++                                                                                       error:&error];
++    if (!entries) {
++      std::fprintf(stderr, "cannot list %s\n", arguments[1]);
++      return 1;
++    }
++    NSMutableDictionary<NSString *, id<MTLLibrary>> *librariesByFunctionName = [NSMutableDictionary dictionary];
++    bool anyFailure = false;
++    const auto probeStarted = std::chrono::steady_clock::now();
++    for (NSString *entry in [entries sortedArrayUsingSelector:@selector(compare:)]) {
++      if (![entry.pathExtension isEqualToString:@"metal"]) continue;
++      NSString *source = [NSString stringWithContentsOfFile:[directoryPath stringByAppendingPathComponent:entry]
++                                                   encoding:NSUTF8StringEncoding
++                                                      error:&error];
++      MTLCompileOptions *options = [MTLCompileOptions new];
++      options.languageVersion = MTLLanguageVersion4_0;
++      const auto compileStarted = std::chrono::steady_clock::now();
++      id<MTLLibrary> library = source ? [device newLibraryWithSource:source options:options error:&error] : nil;
++      const double compileSeconds =
++          std::chrono::duration<double>(std::chrono::steady_clock::now() - compileStarted).count();
++      if (!library) {
++        std::printf("FAIL %s: %s\n", entry.UTF8String, error.localizedDescription.UTF8String);
++        anyFailure = true;
++        continue;
++      }
++      std::printf("ok   %-48s %6.2f s %4lu functions\n", entry.UTF8String, compileSeconds,
++                  static_cast<unsigned long>(library.functionNames.count));
++      for (NSString *functionName in library.functionNames) librariesByFunctionName[functionName] = library;
++    }
++    std::printf("all sources compiled in %.1f s\n",
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - probeStarted).count());
++    for (int index = 2; index < argumentCount; ++index) {
++      NSString *functionName = @(arguments[index]);
++      id<MTLFunction> function = [librariesByFunctionName[functionName] newFunctionWithName:functionName];
++      if (!function) {
++        std::printf("MISSING %s\n", arguments[index]);
++        anyFailure = true;
++        continue;
++      }
++      id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
++      if (!pipeline) {
++        std::printf("PIPELINE FAIL %s: %s\n", arguments[index], error.localizedDescription.UTF8String);
++        anyFailure = true;
++        continue;
++      }
++      std::printf("pipeline OK %-56s threadgroup memory %lu B, max threads %lu\n", arguments[index],
++                  static_cast<unsigned long>(pipeline.staticThreadgroupMemoryLength),
++                  static_cast<unsigned long>(pipeline.maxTotalThreadsPerThreadgroup));
++    }
++    std::printf("RESULT: %s\n", anyFailure ? "FAIL" : "PASS");
++    return anyFailure ? 1 : 0;
++  }
++}
+diff --git a/dev/tests/turboquant/turbo_int4_kv_check.py b/dev/tests/turboquant/turbo_int4_kv_check.py
+new file mode 100644
+index 0000000..9587475
+--- /dev/null
++++ b/dev/tests/turboquant/turbo_int4_kv_check.py
+@@ -0,0 +1,254 @@
++#!/usr/bin/env python3
++"""NumPy half of the turbo-int4 KV tests (kv::Format::TurboInt4, TURBOQUANT-1.7.md).
++
++Checks what turbo_int4_kv_test dumped from the production kernels against a NumPy reference of
++the 1.2.1 port's quantizer (splash/tools/turbo_int4_test.py, cache revision r2):
++
++    turbo_int4_kv_check.py OUTPUT_DIRECTORY store       # packed rows, scales, query rotation
++    turbo_int4_kv_check.py OUTPUT_DIRECTORY attention   # sparse attention vs references
++
++store: the BF16 pages hold exactly the bf16 rows the turbo-int4 store quantized; the reference
++quantizes them in float32 (the rotation's butterflies in the kernel's order, so the rotated rows
++are bit for bit the kernel's) and must give the same bytes but for codes on a rounding boundary,
++whose sums the GPU orders differently (codes off by one < 0.1%, none by more; scales of rows with
++equal codes within 1e-5). Zero rows store zero bytes and a zero scale. Staged queries must be the
++rotation of the BF16 staging's, rounded to bf16 (within one bf16 ulp).
++
++attention: each step row's output against fp64 attention over the same block selection (QSA mask
++and causality): BF16 pages against the exact keys and values (a check of the harness), turbo-int4
++pages against the reconstruction of their own bytes (cosine > 0.999, max error < 2% of the largest
++output: the 1.2.1 test's bound) and against exact attention (reported; mean cosine > 0.97), INT8
++against exact (reported, the baseline).
++"""
++import json, pathlib, re, sys
++
++import numpy as np
++
++HERE = pathlib.Path(__file__).resolve().parent
++ROOT = HERE.parents[2]
++HEADER = ROOT / "runtime/metal/kernels/common/turbo_int4_kv.h"
++LEGACY_SIGNS = ROOT.parent / "tools" / "turbo_signs.json"
++D, KV_HEADS, SCORE_SCALE, BLOCK_TOKENS = 256, 2, 0.0625, 4
++
++
++def header_constants():
++    text = HEADER.read_text()
++    signs = []
++    for name in ("SplashTurboInt4FirstSigns", "SplashTurboInt4SecondSigns"):
++        body = re.search(name + r"\[8\]\s*=\s*\{([^}]*)\}", text).group(1)
++        words = [int(word, 16) for word in re.findall(r"0x([0-9a-fA-F]+)u", body)]
++        assert len(words) == 8
++        sign = np.ones(D, np.float32)
++        for register_index, word in enumerate(words):        # element 32r + l is bit l of word r
++            for lane in range(32):
++                if (word >> lane) & 1:
++                    sign[32 * register_index + lane] = -1.0
++        signs.append(sign)
++    clip = float(re.search(r"SplashTurboInt4ClipRms\s*=\s*([0-9.]+)f", text).group(1))
++    return signs[0], signs[1], np.float32(clip)
++
++
++FIRST_SIGNS, SECOND_SIGNS, CLIP_RMS = header_constants()
++
++
++def hadamard(x):
++    """Normalized Walsh-Hadamard transform in float32, butterflies of stride 1, 2, ..., 128 in order
++    (the kernel's: lane strides 1..16, then register strides 32, 64, 128), then x 1/16 (exact)."""
++    x = np.array(x, np.float32, copy=True)
++    n, stride = x.shape[-1], 1
++    while stride < n:
++        x = x.reshape(*x.shape[:-1], n // (2 * stride), 2, stride)
++        first, second = x[..., 0, :].copy(), x[..., 1, :].copy()
++        x[..., 0, :], x[..., 1, :] = first + second, first - second
++        x = x.reshape(*x.shape[:-3], n)
++        stride *= 2
++    return x * np.float32(0.0625)
++
++
++def rotate(x, inverse=False):
++    before, after = (SECOND_SIGNS, FIRST_SIGNS) if inverse else (FIRST_SIGNS, SECOND_SIGNS)
++    return hadamard(np.asarray(x, np.float32) * before) * after
++
++
++def quantize(rows):
++    """The store: rotate, step over 8 levels of min(clip x rms, max |x|) signed toward the larger
++    side, codes rint(x / step) in -8..7, scale refit by least squares; all float32."""
++    rotated = rotate(rows)
++    positive, negative = rotated.max(-1), (-rotated).max(-1)
++    positive, negative = np.maximum(positive, 0), np.maximum(negative, 0)
++    rms = np.sqrt((rotated * rotated).sum(-1, dtype=np.float32) * np.float32(1 / 256)).astype(np.float32)
++    half_range = (np.minimum(CLIP_RMS * rms, np.maximum(positive, negative)) * np.float32(0.125)).astype(np.float32)
++    step = np.where(positive > negative, -half_range, half_range).astype(np.float32)
++    inverse_step = np.where(half_range > 0, np.float32(1) / np.where(step != 0, step, 1), 0).astype(np.float32)
++    codes = np.clip(np.rint(rotated * inverse_step[..., None]), -8, 7).astype(np.int8)
++    value_code_sum = (rotated * codes).sum(-1, dtype=np.float32)
++    code_square_sum = (codes.astype(np.float32) ** 2).sum(-1)
++    scale = np.where(code_square_sum > 0, value_code_sum / np.where(code_square_sum > 0, code_square_sum, 1), 0)
++    return codes, scale.astype(np.float32)
++
++
++def pack(codes):
++    nibbles = (codes.astype(np.int16) & 0xF).astype(np.uint8)
++    return (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).astype(np.uint8)
++
++
++def unpack(packed):
++    low, high = (packed & 0xF).astype(np.int8), (packed >> 4).astype(np.int8)
++    codes = np.empty(packed.shape[:-1] + (packed.shape[-1] * 2,), np.int8)
++    codes[..., 0::2] = np.where(low >= 8, low - 16, low)
++    codes[..., 1::2] = np.where(high >= 8, high - 16, high)
++    return codes
++
++
++def bf16(x):
++    bits = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
++    bits = ((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000).astype(np.uint32)
++    return bits.view(np.float32)
++
++
++def load(directory, name, dtype, shape):
++    return np.fromfile(directory / name, dtype).reshape(shape)
++
++
++def compare_store(label, rows, got_bytes, got_scales, zero_rows=()):
++    """Returns (ok, line): the GPU's packed rows and scales against quantize(rows)."""
++    codes, scales = quantize(rows)
++    got_codes = unpack(got_bytes)
++    byte_differences = int((got_bytes != pack(codes)).sum())
++    code_differences = np.abs(got_codes.astype(int) - codes.astype(int))
++    rows_alike = (code_differences == 0).all(-1)
++    nonzero = scales != 0
++    relative = np.abs(got_scales - scales) / np.maximum(np.abs(scales), 1e-30)
++    scale_error = float(relative[rows_alike & nonzero].max()) if (rows_alike & nonzero).any() else 0.0
++    zero_ok = all((got_bytes[row] == 0).all() and (got_scales[row] == 0).all() for row in zero_rows)
++    ok = ((code_differences > 1).sum() == 0 and (code_differences > 0).mean() < 1e-3 and scale_error < 1e-5
++          and zero_ok and np.isfinite(got_scales).all())
++    line = (f"{label}: bytes differing {byte_differences}/{got_bytes.size}, codes off by one "
++            f"{int((code_differences == 1).sum())}, by more {int((code_differences > 1).sum())}, "
++            f"scale max relative error {scale_error:.1e}" + (", zero rows zero" if zero_rows else ""))
++    return ok, line
++
++
++def store(directory):
++    meta = json.loads((directory / "store.json").read_text())
++    ok = True
++    if LEGACY_SIGNS.exists():
++        legacy = json.loads(LEGACY_SIGNS.read_text())
++        same = (np.array(legacy["signs256_1"], np.float32) == FIRST_SIGNS).all() and \
++               (np.array(legacy["signs256_2"], np.float32) == SECOND_SIGNS).all()
++        print(f"signs: the header's S1/S2 {'equal' if same else 'DIFFER FROM'} the 1.2.1 port's (tools/turbo_signs.json)")
++        ok &= bool(same)
++    exact_rotation = np.abs(rotate(rotate(np.eye(D, dtype=np.float32)), inverse=True) - np.eye(D)).max()
++    print(f"rotation: R^T R = I within {exact_rotation:.1e}")
++    ok &= exact_rotation < 1e-5
++    for case in meta["cases"]:
++        prefix, rows, query_heads = case["prefix"], case["rows"], case["query_heads"]
++        keys = load(directory, prefix + "_bf16_keys.f32", np.float32, (rows, KV_HEADS, D))
++        values = load(directory, prefix + "_bf16_values.f32", np.float32, (rows, KV_HEADS, D))
++        print(f"{prefix}: group {query_heads // KV_HEADS}, rows [{case['committed']}, {case['committed'] + rows})")
++        for tensor, source, zero_row in (("key", keys, case["zero_key_row"]), ("value", values, case["zero_value_row"])):
++            got_bytes = load(directory, f"{prefix}_turbo_{tensor}_bytes.u8", np.uint8, (rows, KV_HEADS, D // 2))
++            got_scales = load(directory, f"{prefix}_turbo_{tensor}_scales.f32", np.float32, (rows, KV_HEADS))
++            flat_zero = [zero_row * KV_HEADS + head for head in range(KV_HEADS)]
++            case_ok, line = compare_store("  " + tensor + "s", source.reshape(-1, D), got_bytes.reshape(-1, D // 2),
++                                          got_scales.reshape(-1), flat_zero)
++            print(line)
++            ok &= case_ok
++        queries = load(directory, prefix + "_queries.f32", np.float32, (rows, query_heads, D))
++        rotated = load(directory, prefix + "_turbo_queries.f32", np.float32, (rows, query_heads, D))
++        want = bf16(rotate(queries))
++        ulp = np.exp2(np.floor(np.log2(np.maximum(np.abs(want), 1e-30))) - 7)
++        ulps = np.abs(rotated - want) / ulp
++        relative = np.abs(rotated - want).max() / np.abs(want).max()
++        print(f"  query rotation: {float((rotated == want).mean()) * 100:.2f}% bit-equal, max {ulps.max():.0f} bf16 ulp, "
++              f"max relative error {relative:.1e}")
++        ok &= ulps.max() <= 1 and relative < 0.01
++    return ok
++
++
++def attention_rows(queries, keys, values, allowed):
++    """fp64 attention: queries [rows][Q][D], keys/values [tokens][KV][D], allowed [rows][tokens]."""
++    rows, query_heads, _ = queries.shape
++    group = query_heads // KV_HEADS
++    output = np.zeros((rows, query_heads, D))
++    peak = np.zeros((rows, query_heads))
++    for head in range(query_heads):
++        scores = queries[:, head] @ keys[:, head // group].T * SCORE_SCALE      # [rows][tokens]
++        scores = np.where(allowed, scores, -np.inf)
++        scores -= scores.max(-1, keepdims=True)
++        weights = np.exp(scores)
++        weights /= weights.sum(-1, keepdims=True)
++        output[:, head] = weights @ values[:, head // group]
++        peak[:, head] = weights.max(-1)
++    return output, peak
++
++
++def cosine(got, want):
++    got, want = got.reshape(-1, D), want.reshape(-1, D)
++    return (got * want).sum(1) / (np.linalg.norm(got, axis=1) * np.linalg.norm(want, axis=1) + 1e-30)
++
++
++def attention(directory):
++    meta = json.loads((directory / "attention.json").read_text())
++    ok = True
++    for case in meta["cases"]:
++        prefix, rows, committed, query_heads = case["prefix"], case["rows"], case["committed"], case["query_heads"]
++        tokens = committed + rows
++        mask = load(directory, prefix + "_mask.u32", np.uint32, (rows, case["mask_words"]))
++        blocks = np.arange(tokens) // BLOCK_TOKENS
++        selected = ((mask[:, blocks // 32] >> (blocks % 32).astype(np.uint32)) & 1).astype(bool)
++        causal = np.arange(tokens)[None, :] <= committed + np.arange(rows)[:, None]
++        allowed = selected & causal
++        keys = load(directory, prefix + "_bf16_keys.f32", np.float32, (tokens, KV_HEADS, D)).astype(np.float64)
++        values = load(directory, prefix + "_bf16_values.f32", np.float32, (tokens, KV_HEADS, D)).astype(np.float64)
++        queries = load(directory, prefix + "_bf16_queries.f32", np.float32, (rows, query_heads, D)).astype(np.float64)
++        outputs = {label: bf16_bits_to_float(load(directory, f"{prefix}_{label}_output.bf16", np.uint16,
++                                                  (rows, query_heads, D))) for label in ("bf16", "int8", "turbo")}
++        exact, peak = attention_rows(queries, keys, values, allowed)
++        print(f"{prefix}: group {query_heads // KV_HEADS}, {committed} tokens of history + {rows} rows, each row "
++              f"attending {allowed.sum(1).min()}-{allowed.sum(1).max()} of them; peak weight max {peak.max():.2f}")
++        # The turbo-int4 pages: their bytes against the NumPy store (every token of the lane), and
++        # their reconstruction R^T (codes x scale), in the model's basis.
++        reconstructed = {}
++        for tensor, source in (("key", keys), ("value", values)):
++            got_bytes = load(directory, f"{prefix}_turbo_{tensor}_bytes.u8", np.uint8, (tokens, KV_HEADS, D // 2))
++            got_scales = load(directory, f"{prefix}_turbo_{tensor}_scales.f32", np.float32, (tokens, KV_HEADS))
++            case_ok, line = compare_store(f"  stored {tensor}s", source.astype(np.float32).reshape(-1, D),
++                                          got_bytes.reshape(-1, D // 2), got_scales.reshape(-1))
++            print(line)
++            ok &= case_ok
++            reconstructed[tensor] = rotate(unpack(got_bytes) * got_scales[..., None], inverse=True).astype(np.float64)
++        turbo_reference, _ = attention_rows(queries, reconstructed["key"], reconstructed["value"], allowed)
++        largest_peaks = np.argsort(peak.reshape(-1))[-4:]
++
++        def report(label, got, want, against):
++            cosines = cosine(got, want)
++            error = np.abs(got - want).max() / np.abs(want).max()
++            peaked = ", ".join(f"{cosines[index]:.4f}" for index in largest_peaks)
++            print(f"  {label:5s} vs {against}: cosine min {cosines.min():.5f} mean {cosines.mean():.5f}, max error "
++                  f"{error * 100:.2f}% of the largest output; most peaked rows {peaked}")
++            return cosines, error
++
++        cosines, error = report("bf16", outputs["bf16"], exact, "exact attention")
++        ok &= cosines.min() > 0.999 and error < 0.02
++        cosines, error = report("turbo", outputs["turbo"], turbo_reference, "attention over its pages' reconstruction")
++        ok &= cosines.min() > 0.999 and error < 0.02 and np.isfinite(outputs["turbo"]).all()
++        cosines, _ = report("turbo", outputs["turbo"], exact, "exact attention")
++        ok &= cosines.mean() > 0.97
++        report("int8", outputs["int8"], exact, "exact attention")
++    return ok
++
++
++def bf16_bits_to_float(bits):
++    return (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
++
++
++def main():
++    directory, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
++    ok = store(directory) if mode == "store" else attention(directory)
++    print("RESULT:", "PASS" if ok else "FAIL", f"({mode})")
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/dev/tests/turboquant/turbo_int4_kv_test.mm b/dev/tests/turboquant/turbo_int4_kv_test.mm
+new file mode 100644
+index 0000000..cc090ea
+--- /dev/null
++++ b/dev/tests/turboquant/turbo_int4_kv_test.mm
+@@ -0,0 +1,678 @@
++// GPU half of the turbo-int4 KV tests (kv::Format::TurboInt4, TURBOQUANT-1.7.md): it runs the
++// production encoders (ops::PagedAttention) over Qwen4's attention geometries (2 KV heads of 256,
++// token-major values, block-sparse reads) and dumps what they wrote for turbo_int4_kv_check.py,
++// which holds the NumPy reference. Every GPU run is a few small dispatches.
++//
++//   turbo_int4_kv_test KERNEL_DIRECTORY OUTPUT_DIRECTORY MODE
++//
++// KERNEL_DIRECTORY is a runtime-Metal kernel directory (flattened .metal sources, as
++// build/splash.metallib is in a runtime-Metal build); MetalBackend compiles it. MODE:
++//   store      the q/k projection (norms, partial RoPE, K/V store, query staging) of the same rows
++//              into BF16 pages and into turbo-int4 pages, for groups of 8 and 12: the BF16 pages
++//              hold exactly the bf16 rows the turbo-int4 store quantizes, and the BF16 staging the
++//              queries before their rotation.
++//   attention  a history stored by the projection in chunks, then a step of rows that attend a
++//              block-sparse selection of it (QSA masks -> block lists -> sparse split -> reduce),
++//              for BF16, INT8 and turbo-int4 pages over the same inputs.
++//   commit     the turbo-int4 path commit (a verify's accepted rows moved down), checked here.
++//   base-bits  the INT8 and BF16 attention case and an INT8 path commit, every page byte and
++//              output dumped, so that two kernel directories (the base revision's and this
++//              branch's) can be compared byte for byte.
++#import <Foundation/Foundation.h>
++
++#include "HostKvExtents.hpp"
++#include "LinearNumerics.hpp"
++#include "NormReference.hpp"
++#include "TestBuffers.hpp"
++#include "metal/CommandGraph.hpp"
++#include "metal/MetalBackend.hpp"
++#include "metal/abi/KvExtent.h"
++#include "ops/PagedAttention.hpp"
++#include "ops/PagedKv.hpp"
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <random>
++#include <span>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++
++using namespace splash;
++using test::bf16ToFloat;
++using test::floatToBf16;
++
++constexpr uint32_t kHeadDimension = 256, kKvHeads = 2, kRotaryPairs = 32, kPageTokens = 32;
++constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, kTurboRowBytes = kHeadDimension / 2;
++constexpr std::byte kCanaryByte{0xa5};
++constexpr uint16_t kCanaryBf16 = 0xa5a5;
++// +inf in bf16: a gate whose sigmoid is 1, so that a row's output is its attention row.
++constexpr uint16_t kOpenGateBf16 = 0x7f80;
++// K channels scaled up in every row: outliers the rotation spreads over the whole head.
++constexpr std::array kOutlierKeyChannels{3U, 77U, 130U, 131U, 200U, 251U};
++
++void expect(bool condition, const std::string &what) {
++  if (!condition) throw std::runtime_error("FAIL: " + what);
++}
++
++kv::Layout qwen4Layout(kv::Format format) {
++  return {.attentionLayers = 1, .kvHeads = kKvHeads, .headDimension = kHeadDimension, .format = format,
++          .valuesTokenMajor = true, .reads = kv::Reads::SelectedBlocks};
++}
++
++std::string formatLabel(kv::Format format) {
++  switch (format) {
++  case kv::Format::Int8: return "int8";
++  case kv::Format::BFloat16: return "bf16";
++  case kv::Format::TurboInt4: return "turbo";
++  }
++  return "unknown";
++}
++
++uint64_t packedWidth(uint32_t queryHeads) { return (2ULL * queryHeads + 2 * kKvHeads) * kHeadDimension; }
++
++template <class T> void writeFile(const std::string &path, const std::vector<T> &values) {
++  std::ofstream file(path, std::ios::binary);
++  file.write(reinterpret_cast<const char *>(values.data()), std::streamsize(values.size() * sizeof(T)));
++  expect(bool(file), "cannot write " + path);
++}
++
++template <class T> metal::MetalBuffer upload(metal::MetalBackend &backend, const std::vector<T> &values) {
++  metal::MetalBuffer buffer = test::sharedBuffer(backend, std::max<uint64_t>(values.size() * sizeof(T), 16));
++  std::memcpy(buffer.contents(), values.data(), values.size() * sizeof(T));
++  return buffer;
++}
++
++metal::MetalBuffer zeroed(metal::MetalBackend &backend, uint64_t bytes) {
++  metal::MetalBuffer buffer = test::sharedBuffer(backend, std::max<uint64_t>(bytes, 16));
++  std::memset(buffer.contents(), 0, buffer.sizeBytes());
++  return buffer;
++}
++
++void run(metal::MetalBackend &backend, const metal::CommandGraph &graph) {
++  (void)backend.submitCommandAsync(graph.dispatches()).wait();
++}
++
++// The inputs of one lane's projection rows, by absolute token position, so that a history
++// projected in chunks and a step after it read the same rows whatever the chunking.
++struct RowSource final {
++  uint32_t queryHeads = 16;
++  uint64_t seed = 1;
++  float keyDeviation = 1.0f, valueDeviation = 1.0f, outlierFactor = 8.0f;
++  // Tokens whose K or V heads are all zero (a zero row stores zero codes and a zero scale).
++  std::vector<uint32_t> zeroKeyTokens, zeroValueTokens;
++  // Query heads of step rows set to the K head of a history token plus noise of this deviation:
++  // {token position of the row, query head, planted token, noise deviation}.
++  struct Planted final {
++    uint32_t rowPosition, queryHead, plantedToken;
++    float noiseDeviation;
++  };
++  std::vector<Planted> planted;
++
++  // Token `position`'s packed row: each query head's queries and gate, then the K and V heads.
++  [[nodiscard]] std::vector<uint16_t> packedRow(uint32_t position) const {
++    std::vector<float> row = rawRow(position);
++    for (const Planted &plant : planted) {
++      if (plant.rowPosition != position) continue;
++      const std::vector<float> source = rawRow(plant.plantedToken);
++      std::mt19937_64 noise(seed * 7919 + position * 131 + plant.queryHead);
++      std::normal_distribution<float> normal(0.0f, 1.0f);
++      const uint32_t group = queryHeads / kKvHeads, kvHead = plant.queryHead / group;
++      for (uint32_t d = 0; d < kHeadDimension; ++d)
++        row[uint64_t{plant.queryHead} * 2 * kHeadDimension + d] =
++            source[(2ULL * queryHeads + kvHead) * kHeadDimension + d] + plant.noiseDeviation * normal(noise);
++    }
++    std::vector<uint16_t> packed(row.size());
++    for (size_t index = 0; index < row.size(); ++index) packed[index] = floatToBf16(row[index]);
++    for (uint32_t head = 0; head < queryHeads; ++head)
++      std::fill_n(packed.begin() + (uint64_t{head} * 2 + 1) * kHeadDimension, kHeadDimension, kOpenGateBf16);
++    return packed;
++  }
++
++private:
++  [[nodiscard]] std::vector<float> rawRow(uint32_t position) const {
++    std::mt19937_64 engine(seed * 1000003ULL + position);
++    std::normal_distribution<float> normal(0.0f, 1.0f);
++    std::vector<float> row(packedWidth(queryHeads));
++    for (float &value : row) value = normal(engine);
++    const uint64_t keys = 2ULL * queryHeads * kHeadDimension, values = keys + uint64_t{kKvHeads} * kHeadDimension;
++    for (uint32_t head = 0; head < kKvHeads; ++head)
++      for (uint32_t d = 0; d < kHeadDimension; ++d) {
++        float &key = row[keys + uint64_t{head} * kHeadDimension + d];
++        key *= keyDeviation;
++        if (std::find(kOutlierKeyChannels.begin(), kOutlierKeyChannels.end(), d) != kOutlierKeyChannels.end())
++          key *= outlierFactor;
++        row[values + uint64_t{head} * kHeadDimension + d] *= valueDeviation;
++      }
++    if (std::find(zeroKeyTokens.begin(), zeroKeyTokens.end(), position) != zeroKeyTokens.end())
++      std::fill_n(row.begin() + keys, kKvHeads * kHeadDimension, 0.0f);
++    if (std::find(zeroValueTokens.begin(), zeroValueTokens.end(), position) != zeroValueTokens.end())
++      std::fill_n(row.begin() + values, kKvHeads * kHeadDimension, 0.0f);
++    return row;
++  }
++};
++
++// The q/k norm weights (F32, as GGUF targets store them) and RoPE of a run: random tables
++// (any rotation; the store test's) or the identity (the attention test's, whose planted
++// queries then meet their keys).
++struct ProjectionWeights final {
++  ops::NormWeights queryNorm, keyNorm;
++  bool identityRope = false;
++  uint64_t ropeSeed = 0;
++};
++
++ProjectionWeights makeWeights(metal::MetalBackend &backend, uint64_t seed, bool sharedNorm, bool identityRope) {
++  std::mt19937_64 engine(seed);
++  std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
++  std::vector<float> queryWeights(kHeadDimension), keyWeights(kHeadDimension);
++  for (float &weight : queryWeights) weight = 1.0f + 0.3f * unit(engine);
++  for (float &weight : keyWeights) weight = 1.0f + 0.3f * unit(engine);
++  if (sharedNorm) keyWeights = queryWeights;
++  const auto norm = [&](const std::vector<float> &weights) {
++    return test::makeNormWeights(backend, kHeadDimension, true, [&](uint32_t index) { return weights[index]; });
++  };
++  return {norm(queryWeights), norm(keyWeights), identityRope, seed * 31 + 7};
++}
++
++// One lane's pages: the pool's extents, the lane's page ids spread over them (boundary pages
++// first), and its table. Every byte starts as kCanaryByte.
++struct LanePages final {
++  kv::Layout layout;
++  test::HostKvExtents pool;
++  std::vector<uint32_t> pageIds;
++  metal::MetalBuffer table;
++
++  [[nodiscard]] uint32_t pages() const { return static_cast<uint32_t>(pageIds.size()); }
++  [[nodiscard]] uint32_t page(uint32_t token) const { return pageIds[token / kPageTokens]; }
++  template <class T> [[nodiscard]] T *slab(uint32_t tensor, uint32_t token) const {
++    return pool.slab<T>(0, tensor, page(token));
++  }
++  // Every byte of the pool, extent after extent.
++  [[nodiscard]] std::vector<uint8_t> allBytes() const {
++    std::vector<uint8_t> bytes;
++    for (uint32_t extent = 0; extent < pool.extentCount(); ++extent) {
++      const std::span<std::byte> span = pool.bytes(extent);
++      const auto *begin = reinterpret_cast<const uint8_t *>(span.data());
++      bytes.insert(bytes.end(), begin, begin + span.size());
++    }
++    return bytes;
++  }
++};
++
++LanePages makePages(metal::MetalBackend &backend, kv::Format format, uint32_t tokens, uint32_t seed) {
++  const kv::Layout layout = qwen4Layout(format);
++  const uint32_t pages = (tokens + kPageTokens - 1) / kPageTokens;
++  const auto spread = test::HostKvExtents::spread(pages + 2);
++  LanePages lane{layout, test::HostKvExtents(backend, layout, spread.extentPages, spread.extents),
++                 test::HostKvExtents::mixedPages(spread, pages, seed), {}};
++  for (uint32_t extent = 0; extent < lane.pool.extentCount(); ++extent)
++    std::fill(lane.pool.bytes(extent).begin(), lane.pool.bytes(extent).end(), kCanaryByte);
++  lane.table = zeroed(backend, uint64_t{pages} * sizeof(SplashKvPage));
++  lane.pool.writeTable(lane.pageIds, lane.table);
++  return lane;
++}
++
++// One projection command of rows [committed, committed + rows) of a lane: its staged queries
++// are [KV head][row of `stride`][query head in group][dimension], kCanaryBf16 where unwritten.
++struct Projection final {
++  metal::MetalBuffer packed, ropeCos, ropeSin, queries, layoutRows;
++  kv::ChunkedPrefillParams sequence{};
++  uint32_t rows = 0, stride = 0;
++};
++
++Projection addProjection(metal::MetalBackend &backend, metal::CommandGraph &graph, const LanePages &lane,
++                         const RowSource &source, const ProjectionWeights &weights, uint32_t committed,
++                         uint32_t rows) {
++  Projection projection;
++  projection.rows = rows;
++  projection.stride = (rows + kPageTokens - 1) / kPageTokens * kPageTokens;
++  std::vector<uint16_t> packed;
++  for (uint32_t row = 0; row < rows; ++row) {
++    const std::vector<uint16_t> packedRow = source.packedRow(committed + row);
++    packed.insert(packed.end(), packedRow.begin(), packedRow.end());
++  }
++  projection.packed = upload(backend, packed);
++  std::vector<float> cosines(uint64_t{rows} * kRotaryPairs, 1.0f), sines(uint64_t{rows} * kRotaryPairs, 0.0f);
++  if (!weights.identityRope) {
++    for (uint32_t row = 0; row < rows; ++row) {
++      std::mt19937_64 engine(weights.ropeSeed * 1000003ULL + committed + row);
++      std::uniform_real_distribution<double> unit(-1.0, 1.0);
++      for (uint32_t pair = 0; pair < kRotaryPairs; ++pair) {
++        const double angle = 3.14159265358979 * unit(engine);
++        cosines[uint64_t{row} * kRotaryPairs + pair] = float(std::cos(angle));
++        sines[uint64_t{row} * kRotaryPairs + pair] = float(std::sin(angle));
++      }
++    }
++  }
++  projection.ropeCos = upload(backend, cosines);
++  projection.ropeSin = upload(backend, sines);
++  const uint32_t group = source.queryHeads / kKvHeads;
++  projection.queries = test::sharedBuffer(backend, uint64_t{kKvHeads} * projection.stride * group * kHeadDimension * 2);
++  std::fill_n(static_cast<uint16_t *>(projection.queries.contents()), projection.queries.sizeBytes() / 2, kCanaryBf16);
++  projection.layoutRows = upload(backend, std::vector<SplashLaneRows>{{0, rows}});
++  projection.sequence = ops::PagedAttention::chunkParams(committed, rows, projection.stride, lane.pages());
++  const std::array tables{lane.table};
++  const std::array sequences{projection.sequence};
++  ops::PagedAttention::addProjection(graph, projection.packed, weights.queryNorm, weights.keyNorm, projection.ropeCos,
++                                     projection.ropeSin, projection.queries, lane.pool.layer(0), tables, sequences,
++                                     {projection.layoutRows, rows}, source.queryHeads, lane.layout);
++  return projection;
++}
++
++// A staged query of query head `head` of row `row`, as a float.
++float stagedQuery(const Projection &projection, uint32_t queryHeads, uint32_t row, uint32_t head, uint32_t d) {
++  const uint32_t group = queryHeads / kKvHeads;
++  const uint64_t index =
++      ((uint64_t{head / group} * projection.stride + row) * group + head % group) * kHeadDimension + d;
++  return bf16ToFloat(static_cast<const uint16_t *>(projection.queries.contents())[index]);
++}
++
++// Rows [first, first + rows) of a lane's stored K or V, [token][KV head][dimension] (BF16 pages).
++std::vector<float> storedBf16(const LanePages &lane, uint32_t tensor, uint32_t first, uint32_t rows) {
++  std::vector<float> stored;
++  for (uint32_t token = first; token < first + rows; ++token)
++    for (uint32_t head = 0; head < kKvHeads; ++head)
++      for (uint32_t d = 0; d < kHeadDimension; ++d)
++        stored.push_back(bf16ToFloat(lane.slab<uint16_t>(tensor, token)[splash_kv_key_element(
++            head, token % kPageTokens, d, kHeadDimension)]));
++  return stored;
++}
++
++// The packed rows [token][KV head][128 bytes] and scales [token][KV head] of turbo-int4 pages.
++std::vector<uint8_t> storedTurboBytes(const LanePages &lane, uint32_t tensor, uint32_t first, uint32_t rows) {
++  std::vector<uint8_t> stored;
++  for (uint32_t token = first; token < first + rows; ++token)
++    for (uint32_t head = 0; head < kKvHeads; ++head) {
++      const uint8_t *row = lane.slab<uint8_t>(tensor, token) +
++                           splash_kv_key_element(head, token % kPageTokens, 0, kHeadDimension) / 2;
++      stored.insert(stored.end(), row, row + kTurboRowBytes);
++    }
++  return stored;
++}
++std::vector<float> storedScales(const LanePages &lane, uint32_t tensor, uint32_t first, uint32_t rows) {
++  std::vector<float> stored;
++  for (uint32_t token = first; token < first + rows; ++token)
++    for (uint32_t head = 0; head < kKvHeads; ++head)
++      stored.push_back(lane.slab<float>(tensor, token)[splash_kv_scale_element(head, token % kPageTokens)]);
++  return stored;
++}
++
++// Whether a token's slot of a turbo-int4 page still holds the canary in every tensor.
++bool turboSlotUntouched(const LanePages &lane, uint32_t token) {
++  for (uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES})
++    for (uint32_t head = 0; head < kKvHeads; ++head) {
++      const auto *row = lane.slab<std::byte>(tensor, token) +
++                        splash_kv_key_element(head, token % kPageTokens, 0, kHeadDimension) / 2;
++      if (std::any_of(row, row + kTurboRowBytes, [](std::byte byte) { return byte != kCanaryByte; })) return false;
++    }
++  for (uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
++    for (uint32_t head = 0; head < kKvHeads; ++head) {
++      const auto *scale = lane.slab<std::byte>(tensor, token) + splash_kv_scale_element(head, token % kPageTokens) * 4;
++      if (std::any_of(scale, scale + 4, [](std::byte byte) { return byte != kCanaryByte; })) return false;
++    }
++  return true;
++}
++
++// ---- store -------------------------------------------------------------------------------
++
++void storeMode(metal::MetalBackend &backend, const std::string &output) {
++  struct StoreCase final {
++    uint32_t queryHeads, committed, rows;
++  };
++  const std::array cases{StoreCase{16, 5, 37}, StoreCase{16, 2045, 8}, StoreCase{24, 5, 37}, StoreCase{24, 2045, 8}};
++  std::ostringstream meta;
++  meta << "{\"cases\": [";
++  for (size_t index = 0; index < cases.size(); ++index) {
++    const StoreCase c = cases[index];
++    RowSource source;
++    source.queryHeads = c.queryHeads;
++    source.seed = 100 + index;
++    source.zeroKeyTokens = {c.committed + 3};
++    source.zeroValueTokens = {c.committed + 4};
++    const ProjectionWeights weights = makeWeights(backend, 200 + index, false, false);
++    const std::string prefix = output + "/store_" + std::to_string(index);
++    std::vector<float> bf16Queries;
++    for (const kv::Format format : {kv::Format::BFloat16, kv::Format::TurboInt4}) {
++      const LanePages lane = makePages(backend, format, c.committed + c.rows, 7 + uint32_t(index));
++      metal::CommandGraph graph;
++      const Projection projection = addProjection(backend, graph, lane, source, weights, c.committed, c.rows);
++      const std::string kernel = graph.dispatches()[0].pipelineName;
++      const std::string want = std::string(format == kv::Format::TurboInt4 ? "attention_turbo_int4" : "attention_bf16") +
++                               "_qkv_kv2_g" + std::to_string(c.queryHeads / kKvHeads) + "_vt_f32";
++      expect(graph.dispatches().size() == 1 && kernel == want, "the projection runs " + kernel + ", not " + want);
++      run(backend, graph);
++      std::vector<float> queries;
++      for (uint32_t row = 0; row < c.rows; ++row)
++        for (uint32_t head = 0; head < c.queryHeads; ++head)
++          for (uint32_t d = 0; d < kHeadDimension; ++d) queries.push_back(stagedQuery(projection, c.queryHeads, row, head, d));
++      // No staged query past the rows is written.
++      const auto *staged = static_cast<const uint16_t *>(projection.queries.contents());
++      const uint32_t group = c.queryHeads / kKvHeads;
++      bool stagingKept = true;
++      for (uint32_t kvHead = 0; kvHead < kKvHeads; ++kvHead)
++        for (uint32_t row = c.rows; row < projection.stride; ++row)
++          for (uint64_t element = 0; element < uint64_t{group} * kHeadDimension; ++element)
++            stagingKept &= staged[(uint64_t{kvHead} * projection.stride + row) * group * kHeadDimension + element] ==
++                           kCanaryBf16;
++      expect(stagingKept, "the projection wrote staged queries past its rows");
++      if (format == kv::Format::BFloat16) {
++        writeFile(prefix + "_bf16_keys.f32", storedBf16(lane, SPLASH_KV_KEYS, c.committed, c.rows));
++        writeFile(prefix + "_bf16_values.f32", storedBf16(lane, SPLASH_KV_VALUES, c.committed, c.rows));
++        writeFile(prefix + "_queries.f32", queries);
++        bf16Queries = queries;
++        continue;
++      }
++      writeFile(prefix + "_turbo_key_bytes.u8", storedTurboBytes(lane, SPLASH_KV_KEYS, c.committed, c.rows));
++      writeFile(prefix + "_turbo_value_bytes.u8", storedTurboBytes(lane, SPLASH_KV_VALUES, c.committed, c.rows));
++      writeFile(prefix + "_turbo_key_scales.f32", storedScales(lane, SPLASH_KV_KEY_SCALES, c.committed, c.rows));
++      writeFile(prefix + "_turbo_value_scales.f32", storedScales(lane, SPLASH_KV_VALUE_SCALES, c.committed, c.rows));
++      writeFile(prefix + "_turbo_queries.f32", queries);
++      // Slots of the touched pages outside the rows keep the canary.
++      bool othersKept = true;
++      for (uint32_t token = c.committed / kPageTokens * kPageTokens; token < lane.pages() * kPageTokens; ++token)
++        if (token < c.committed || token >= c.committed + c.rows) othersKept &= turboSlotUntouched(lane, token);
++      expect(othersKept, "the turbo-int4 store wrote a slot outside its rows");
++      expect(queries != bf16Queries, "the turbo-int4 projection left its queries unrotated");
++    }
++    meta << (index ? ", " : "") << "{\"prefix\": \"store_" << index << "\", \"query_heads\": " << c.queryHeads
++         << ", \"committed\": " << c.committed << ", \"rows\": " << c.rows << ", \"zero_key_row\": 3"
++         << ", \"zero_value_row\": 4}";
++    std::cout << "store case " << index << ": q=" << c.queryHeads << " committed=" << c.committed
++              << " rows=" << c.rows << " dumped (canaries kept)\n";
++  }
++  meta << "]}\n";
++  std::ofstream(output + "/store.json") << meta.str();
++}
++
++// ---- attention ---------------------------------------------------------------------------
++
++// QSA masks of a lane's step rows in every way a tile's block list must tell apart (the
++// upstream plan test's setQsaMasks): rows past `topBlocks` complete blocks attend whole pages,
++// one block per row of a page, blocks only one row attends, pages no row attends, and their own
++// block; earlier rows every block.
++std::vector<uint32_t> qsaMasks(uint32_t committed, uint32_t rows, uint32_t maskWords, uint32_t topBlocks) {
++  constexpr uint32_t pageBlocks = kPageTokens / kBlockTokens;
++  std::vector<uint32_t> mask(uint64_t{rows} * maskWords, 0U);
++  for (uint32_t row = 0; row < rows; ++row) {
++    uint32_t *bits = mask.data() + uint64_t{row} * maskWords;
++    const uint32_t complete = (committed + row + 1) / kBlockTokens;
++    for (uint32_t block = 0; block <= complete; ++block) {
++      const uint32_t page = block / pageBlocks, slot = block % pageBlocks;
++      const bool take = complete <= topBlocks || block == complete || page % 5 == 0 ||
++                        (page % 5 == 2 && slot == row % 8) || (page % 11 == 1 + row % 8 && slot % 2 == 0) ||
++                        (page % 13 == 2 + row % 8 && slot == (page + row) % 8);
++      if (take) bits[block / 32] |= 1U << (block % 32);
++    }
++  }
++  return mask;
++}
++
++struct AttentionCase final {
++  std::string name;
++  uint32_t queryHeads, committed, rows;
++};
++
++// Stores a lane's history and step by the projection (the history in chunks of 512 rows), and
++// attends the step's rows through block lists of `mask`. Returns the output rows
++// [row][query head][dimension] (bf16 bits) and leaves the lane's pages and the step's
++// projection to the caller.
++std::vector<uint16_t> attend(metal::MetalBackend &backend, const AttentionCase &c, const RowSource &source,
++                             const ProjectionWeights &weights, const LanePages &lane, const std::vector<uint32_t> &mask,
++                             uint32_t maskWords, Projection &step) {
++  for (uint32_t first = 0; first < c.committed; first += 512) {
++    metal::CommandGraph history;
++    (void)addProjection(backend, history, lane, source, weights, first, std::min(512U, c.committed - first));
++    run(backend, history);
++  }
++  const uint32_t visible = c.committed + c.rows, lists = kv::attentionTiles(c.rows);
++  const uint32_t listStride = visible / kBlockTokens + 1;
++  metal::CommandGraph graph;
++  const metal::MetalBuffer maskBuffer = upload(backend, mask);
++  const ops::AttentionBlocks blocks{zeroed(backend, uint64_t{lists} * listStride * 4), zeroed(backend, lists * 4ULL),
++                                    listStride, 0};
++  step = addProjection(backend, graph, lane, source, weights, c.committed, c.rows);
++  const ops::AttentionRows rows{step.layoutRows, c.rows};
++  const std::array listRows{ops::BlockListRows{0, c.rows, c.committed, 0}};
++  ops::PagedAttention::addBlockLists(graph, maskBuffer, maskWords, listRows, rows, blocks);
++  const std::array sequences{step.sequence};
++  const ops::AttentionPlan plan =
++      ops::PagedAttention::plan(sequences, c.queryHeads, lane.layout, ops::kApple10Attention, ops::Int8Activations::On,
++                                ops::PagedAttention::workspace(4 * ops::kAttentionSequenceSplits, c.queryHeads,
++                                                               lane.layout));
++  const metal::MetalBuffer partials = zeroed(backend, plan.workspace().partialsBytes);
++  const metal::MetalBuffer statistics = zeroed(backend, plan.workspace().statisticsBytes);
++  const metal::MetalBuffer output = zeroed(backend, uint64_t{c.rows} * c.queryHeads * kHeadDimension * 2);
++  const std::array histories{ops::AttentionHistory{lane.pool.layer(0), lane.table, blocks}};
++  (void)ops::PagedAttention::addAttention(graph, plan, step.queries, partials, statistics, sequences, histories, rows,
++                                          {step.packed, output});
++  const std::string format = formatLabel(lane.layout.format);
++  const std::string splitName(plan.splitPipeline(false)), reduceName(plan.reducePipeline());
++  const std::string geometry = "_kv2_g" + std::to_string(c.queryHeads / kKvHeads) + "_vt";
++  const std::string kernelFormat = lane.layout.format == kv::Format::TurboInt4 ? "turbo_int4"
++                                   : lane.layout.format == kv::Format::Int8     ? "q8"
++                                                                                : "bf16";
++  expect(splitName == "attention_" + kernelFormat + "_sparse" + geometry,
++         "a " + format + " plan splits with " + splitName);
++  expect(reduceName == (lane.layout.format == kv::Format::TurboInt4 ? "attention_turbo_int4_sparse_reduce" + geometry
++                                                                    : "attention_sparse_reduce" + geometry),
++         "a " + format + " plan reduces with " + reduceName);
++  run(backend, graph);
++  const auto *values = static_cast<const uint16_t *>(output.contents());
++  std::cout << "  " << format << ": " << splitName << " + " << reduceName << ", splits "
++            << plan.sequences()[0].splits << "\n";
++  return {values, values + output.sizeBytes() / 2};
++}
++
++const std::array kAttentionCases{AttentionCase{"decode", 16, 2045, 8}, AttentionCase{"prefill", 16, 1000, 40},
++                                 AttentionCase{"decode_g12", 24, 2045, 8}};
++
++RowSource attentionSource(const AttentionCase &c, uint64_t seed) {
++  RowSource source;
++  source.queryHeads = c.queryHeads;
++  source.seed = seed;
++  // Peaked rows: query heads that meet one history key, alone or through noise. The planted
++  // tokens sit in pages every row attends (page % 5 == 0 of qsaMasks).
++  source.planted = {{c.committed + 1, 0, 160 + 3, 0.0f},
++                    {c.committed + 2, 3, 480 + 9, 2.0f},
++                    {c.committed + 5, c.queryHeads - 1, 800 + 21, 4.0f},
++                    {c.committed + 6, c.queryHeads / 2, c.committed / 160 * 160 + 1, 2.0f}};
++  return source;
++}
++
++void attentionMode(metal::MetalBackend &backend, const std::string &output) {
++  std::ostringstream meta;
++  meta << "{\"cases\": [";
++  for (size_t index = 0; index < kAttentionCases.size(); ++index) {
++    const AttentionCase &c = kAttentionCases[index];
++    const RowSource source = attentionSource(c, 300 + index);
++    const ProjectionWeights weights = makeWeights(backend, 400 + index, true, true);
++    const uint32_t visible = c.committed + c.rows, maskWords = visible / kBlockTokens / 32 + 2;
++    const std::vector<uint32_t> mask = qsaMasks(c.committed, c.rows, maskWords, 40);
++    const std::string prefix = output + "/attention_" + c.name;
++    std::cout << "attention " << c.name << ": q=" << c.queryHeads << " committed=" << c.committed
++              << " rows=" << c.rows << "\n";
++    writeFile(prefix + "_mask.u32", mask);
++    for (const kv::Format format : {kv::Format::BFloat16, kv::Format::Int8, kv::Format::TurboInt4}) {
++      const LanePages lane = makePages(backend, format, visible, 11 + uint32_t(index));
++      Projection step;
++      const std::vector<uint16_t> attended = attend(backend, c, source, weights, lane, mask, maskWords, step);
++      const std::string label = formatLabel(format);
++      writeFile(prefix + "_" + label + "_output.bf16", attended);
++      std::vector<float> queries;
++      for (uint32_t row = 0; row < c.rows; ++row)
++        for (uint32_t head = 0; head < c.queryHeads; ++head)
++          for (uint32_t d = 0; d < kHeadDimension; ++d) queries.push_back(stagedQuery(step, c.queryHeads, row, head, d));
++      writeFile(prefix + "_" + label + "_queries.f32", queries);
++      if (format == kv::Format::BFloat16) {
++        writeFile(prefix + "_bf16_keys.f32", storedBf16(lane, SPLASH_KV_KEYS, 0, visible));
++        writeFile(prefix + "_bf16_values.f32", storedBf16(lane, SPLASH_KV_VALUES, 0, visible));
++      } else if (format == kv::Format::TurboInt4) {
++        writeFile(prefix + "_turbo_key_bytes.u8", storedTurboBytes(lane, SPLASH_KV_KEYS, 0, visible));
++        writeFile(prefix + "_turbo_value_bytes.u8", storedTurboBytes(lane, SPLASH_KV_VALUES, 0, visible));
++        writeFile(prefix + "_turbo_key_scales.f32", storedScales(lane, SPLASH_KV_KEY_SCALES, 0, visible));
++        writeFile(prefix + "_turbo_value_scales.f32", storedScales(lane, SPLASH_KV_VALUE_SCALES, 0, visible));
++      }
++    }
++    meta << (index ? ", " : "") << "{\"prefix\": \"attention_" << c.name << "\", \"query_heads\": " << c.queryHeads
++         << ", \"committed\": " << c.committed << ", \"rows\": " << c.rows << ", \"mask_words\": " << maskWords
++         << "}";
++  }
++  meta << "]}\n";
++  std::ofstream(output + "/attention.json") << meta.str();
++}
++
++// ---- commit ------------------------------------------------------------------------------
++
++// A verify's accepted path: rows 0, 2, 4, 5 and 7 of 8 after `committed` tokens move to
++// depths 0..4, across a page boundary (30 + 2 = 32).
++constexpr uint32_t kCommitCommitted = 30, kCommitRows = 8, kCommitPath = 0b10110101U;
++
++// Fills a lane's step slots with random bytes (scales random floats), commits the path, and
++// returns every pool byte before and after.
++std::pair<std::vector<uint8_t>, std::vector<uint8_t>> commitPath(metal::MetalBackend &backend, kv::Format format) {
++  const LanePages lane = makePages(backend, format, kCommitCommitted + kCommitRows, 5);
++  std::mt19937 engine(17);
++  std::uniform_int_distribution<int> byte(0, 255);
++  std::uniform_real_distribution<float> scale(0.001f, 0.1f);
++  const uint64_t rowBytes = format == kv::Format::TurboInt4 ? kTurboRowBytes : kHeadDimension;
++  for (uint32_t token = kCommitCommitted; token < kCommitCommitted + kCommitRows; ++token)
++    for (uint32_t head = 0; head < kKvHeads; ++head) {
++      const uint64_t element = splash_kv_key_element(head, token % kPageTokens, 0, kHeadDimension);
++      for (uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES}) {
++        auto *row = lane.slab<uint8_t>(tensor, token) + element * rowBytes / kHeadDimension;
++        for (uint64_t at = 0; at < rowBytes; ++at) row[at] = uint8_t(byte(engine));
++      }
++      for (uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
++        lane.slab<float>(tensor, token)[splash_kv_scale_element(head, token % kPageTokens)] = scale(engine);
++    }
++  const std::vector<uint8_t> before = lane.allBytes();
++  metal::CommandGraph graph;
++  const std::array tables{lane.table};
++  const std::array committed{kCommitCommitted};
++  ops::PagedAttention::addPathCommit(graph, lane.layout, lane.layout.pageSlots(), lane.pool.extentPages(), tables,
++                                     committed, kCommitRows, upload(backend, std::vector<uint32_t>{kCommitPath}));
++  const std::string want = format == kv::Format::TurboInt4 ? "attention_turbo_int4_commit_kv2_vt"
++                                                           : "attention_q8_commit_kv2_vt";
++  expect(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == want,
++         "the path commit runs " + graph.dispatches()[0].pipelineName + ", not " + want);
++  run(backend, graph);
++  return {before, lane.allBytes()};
++}
++
++void commitMode(metal::MetalBackend &backend) {
++  const LanePages layoutOnly = makePages(backend, kv::Format::TurboInt4, kCommitCommitted + kCommitRows, 5);
++  const auto [before, after] = commitPath(backend, kv::Format::TurboInt4);
++  // The bytes the commit must leave: each accepted row's K/V rows and scales at its depth's
++  // slot, every other byte as it was. Byte offsets are relative to the first extent's start,
++  // which allBytes() concatenates; the pages are layoutOnly's (same layout and seed).
++  std::vector<uint8_t> want = before;
++  std::vector<uint64_t> extentStarts;
++  uint64_t start = 0;
++  for (uint32_t extent = 0; extent < layoutOnly.pool.extentCount(); ++extent) {
++    extentStarts.push_back(start);
++    start += layoutOnly.pool.bytes(extent).size();
++  }
++  const auto offsetOf = [&](const void *address, uint32_t page) {
++    const uint32_t extent = page / layoutOnly.pool.extentPages();
++    const auto *extentBase = reinterpret_cast<const uint8_t *>(layoutOnly.pool.bytes(extent).data());
++    return extentStarts[extent] + uint64_t(static_cast<const uint8_t *>(address) - extentBase);
++  };
++  uint32_t moved = 0;
++  for (uint32_t depth = 0, rows = kCommitPath; rows; ++depth, rows &= rows - 1) {
++    const uint32_t row = uint32_t(std::countr_zero(rows));
++    if (row == depth) continue;
++    const uint32_t from = kCommitCommitted + row, to = kCommitCommitted + depth;
++    for (uint32_t head = 0; head < kKvHeads; ++head) {
++      for (uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES}) {
++        const uint64_t source =
++            offsetOf(layoutOnly.slab<uint8_t>(tensor, from) +
++                         splash_kv_key_element(head, from % kPageTokens, 0, kHeadDimension) / 2,
++                     layoutOnly.page(from));
++        const uint64_t target = offsetOf(layoutOnly.slab<uint8_t>(tensor, to) +
++                                             splash_kv_key_element(head, to % kPageTokens, 0, kHeadDimension) / 2,
++                                         layoutOnly.page(to));
++        std::copy_n(before.begin() + int64_t(source), kTurboRowBytes, want.begin() + int64_t(target));
++      }
++      for (uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES}) {
++        const uint64_t source = offsetOf(
++            layoutOnly.slab<float>(tensor, from) + splash_kv_scale_element(head, from % kPageTokens), layoutOnly.page(from));
++        const uint64_t target = offsetOf(
++            layoutOnly.slab<float>(tensor, to) + splash_kv_scale_element(head, to % kPageTokens), layoutOnly.page(to));
++        std::copy_n(before.begin() + int64_t(source), 4, want.begin() + int64_t(target));
++      }
++    }
++    ++moved;
++  }
++  uint64_t differing = 0;
++  for (size_t index = 0; index < want.size(); ++index) differing += want[index] != after[index];
++  expect(moved == 4, "the commit test's path moves four rows");
++  expect(differing == 0, "the turbo-int4 path commit left " + std::to_string(differing) +
++                             " bytes other than the host's moves (rows 2, 4, 5, 7 to depths 1-4 across a page)");
++  std::cout << "turbo-int4 path commit: 4 rows x 2 KV heads moved (128-byte K/V rows and scales), every other byte "
++               "kept: PASS\n";
++}
++
++// ---- base-bits ---------------------------------------------------------------------------
++
++void baseBitsMode(metal::MetalBackend &backend, const std::string &output) {
++  std::vector<uint8_t> dump;
++  const auto append = [&](const auto &values) {
++    const auto *begin = reinterpret_cast<const uint8_t *>(values.data());
++    dump.insert(dump.end(), begin, begin + values.size() * sizeof(values[0]));
++  };
++  for (size_t index = 0; index < kAttentionCases.size(); ++index) {
++    const AttentionCase &c = kAttentionCases[index];
++    const RowSource source = attentionSource(c, 300 + index);
++    const ProjectionWeights weights = makeWeights(backend, 400 + index, true, true);
++    const uint32_t visible = c.committed + c.rows, maskWords = visible / kBlockTokens / 32 + 2;
++    const std::vector<uint32_t> mask = qsaMasks(c.committed, c.rows, maskWords, 40);
++    std::cout << "base bits " << c.name << ":\n";
++    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
++      const LanePages lane = makePages(backend, format, visible, 11 + uint32_t(index));
++      Projection step;
++      append(attend(backend, c, source, weights, lane, mask, maskWords, step));
++      append(lane.allBytes());
++      const auto *staged = static_cast<const uint16_t *>(step.queries.contents());
++      append(std::vector<uint16_t>(staged, staged + step.queries.sizeBytes() / 2));
++    }
++  }
++  const auto [before, after] = commitPath(backend, kv::Format::Int8);
++  append(after);
++  writeFile(output + "/base_bits.bin", dump);
++  std::cout << "base bits: " << dump.size() << " bytes dumped to " << output << "/base_bits.bin\n";
++}
++
++} // namespace
++
++int main(int argumentCount, char **arguments) {
++  @autoreleasepool {
++    try {
++      if (argumentCount != 4)
++        throw std::runtime_error("usage: turbo_int4_kv_test KERNEL_DIRECTORY OUTPUT_DIRECTORY "
++                                 "store|attention|commit|base-bits");
++      metal::MetalBackend backend(arguments[1]);
++      const std::string output = arguments[2], mode = arguments[3];
++      if (mode == "store") storeMode(backend, output);
++      else if (mode == "attention") attentionMode(backend, output);
++      else if (mode == "commit") commitMode(backend);
++      else if (mode == "base-bits") baseBitsMode(backend, output);
++      else throw std::runtime_error("unknown mode " + mode);
++      std::cout << "RESULT: PASS (" << mode << ")\n";
++      return 0;
++    } catch (const std::exception &error) {
++      std::cout << error.what() << "\nRESULT: FAIL\n";
++      return 1;
++    }
++  }
++}
+diff --git a/dev/tools/flatten_metal.py b/dev/tools/flatten_metal.py
+new file mode 100755
+index 0000000..ecdfb88
+--- /dev/null
++++ b/dev/tools/flatten_metal.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""Flatten a Splash .metal kernel file into one self-contained source for runtime compilation.
++
++The engine's offline build compiles each runtime/metal/kernels/{prefill,decode,shared}/*.metal with
++`-Iruntime`; Metal's runtime compiler (MTLDevice newLibraryWithSource:) has no include path, so
++every `#include "metal/..."` is inlined here, once per file (#pragma once semantics). System
++includes (<metal_stdlib>, <MetalPerformancePrimitives/...>) stay as they are.
++
++    flatten_metal.py RUNTIME_ROOT KERNEL.metal > out.metal
++    flatten_metal.py RUNTIME_ROOT --all OUT_DIR        # every production kernel, one file each
++"""
++import pathlib, re, sys
++
++INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"\s*$')
++PRAGMA_ONCE = re.compile(r'^\s*#\s*pragma\s+once\s*$')
++
++
++def label(root: pathlib.Path, path: pathlib.Path) -> str:
++    try:
++        return str(path.relative_to(root.resolve()))
++    except ValueError:                     # a file outside the runtime tree, e.g. a test kernel
++        return str(path)
++
++
++def flatten(root: pathlib.Path, path: pathlib.Path, seen: set, out: list):
++    path = path.resolve()
++    if path in seen:
++        return
++    seen.add(path)
++    out.append(f"// ---- begin {label(root, path)}\n")
++    for line in path.read_text().splitlines(keepends=True):
++        if PRAGMA_ONCE.match(line):
++            continue
++        m = INCLUDE.match(line)
++        if m:
++            target = (root / m[1]) if m[1].startswith("metal/") else (path.parent / m[1])
++            if not target.exists():
++                raise SystemExit(f"{path}: cannot resolve include {m[1]}")
++            flatten(root, target, seen, out)
++            continue
++        out.append(line)
++    if not out[-1].endswith("\n"):
++        out.append("\n")
++    out.append(f"// ---- end {label(root, path)}\n")
++
++
++def flatten_file(root, kernel):
++    out = []
++    flatten(pathlib.Path(root), pathlib.Path(kernel), set(), out)
++    return "".join(out)
++
++
++if __name__ == "__main__":
++    root = pathlib.Path(sys.argv[1])
++    if len(sys.argv) == 4 and sys.argv[2] == "--all":
++        dest = pathlib.Path(sys.argv[3])
++        dest.mkdir(parents=True, exist_ok=True)
++        for phase in ("prefill", "decode", "shared"):
++            for kernel in sorted((root / "metal" / "kernels" / phase).glob("*.metal")):
++                (dest / f"{phase}__{kernel.stem}.metal").write_text(flatten_file(root, kernel))
++    else:
++        sys.stdout.write(flatten_file(root, sys.argv[2]))
+diff --git a/runtime/engine/NativeArguments.cpp b/runtime/engine/NativeArguments.cpp
+index e506924..89de6cb 100644
+--- a/runtime/engine/NativeArguments.cpp
++++ b/runtime/engine/NativeArguments.cpp
+@@ -134,9 +134,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
+     const std::string_view option(argv[next]);
+     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
+     if (option == "--kv-format") {
+-      if (value != "int8" && value != "bf16")
+-        throw UsageError("--kv-format requires int8 or bf16");
+-      result.kvFormat = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
++      if (value != "int8" && value != "bf16" && value != "turbo-int4")
++        throw UsageError("--kv-format requires int8, bf16 or turbo-int4");
++      result.kvFormat = value == "int8"   ? kv::Format::Int8
++                        : value == "bf16" ? kv::Format::BFloat16
++                                          : kv::Format::TurboInt4;
+     } else if (option == "--state-format") {
+       if (value != "fp32" && value != "bf16")
+         throw UsageError("--state-format requires fp32 or bf16");
+diff --git a/runtime/engine/RuntimeResources.mm b/runtime/engine/RuntimeResources.mm
+index dd7d587..ef9d147 100644
+--- a/runtime/engine/RuntimeResources.mm
++++ b/runtime/engine/RuntimeResources.mm
+@@ -596,6 +596,10 @@ RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestS
+   // key is pooled, normalized or rotated changes this line.
+   if (kv.indexDimension)
+     canonical << " index " << kv.indexDimension << " bf16 block " << SPLASH_ATTENTION_BLOCK_TOKENS;
++  // turbo-int4's store math (kernels/common/turbo_int4_kv.h), by its
++  // revision; the other formats' lines stay as they were.
++  if (kv.format == kv::Format::TurboInt4)
++    canonical << " turbo-int4 r" << kv::kTurboInt4QuantizerRevision << " wht256 seed 250419874 clip 2.7 ls";
+   // A sliding window (kv::Layout::windowTokens), which also orders a page's
+   // regions in its slot (kv::Layout::region) and labels a slot with its
+   // page's form (KvSlotLabel). A layout without one keeps the line it had.
+@@ -806,6 +810,11 @@ throw RuntimeResourcesError(RuntimeResourceStage::CapabilityValidation,
+   // and whether its KV file opened.
+   kv::Layout kvLayout = config.model.targetKvLayout;
+   kvLayout.format = config.kvFormat;
++  if (kvLayout.format == kv::Format::TurboInt4 && !kvLayout.valid())
++    throw RuntimeResourcesError(
++        RuntimeResourceStage::Configuration,
++        "--kv-format turbo-int4 needs a model whose attention reads the blocks its index selects over 256-dimension "
++        "KV heads (the Qwen4 families: Qwen4-35B-A3B, Qwen3.8-Flash-Next); use int8 or bf16 for this model");
+   // How the KV tier lays a block out in its slots, a file for each of its
+   // components, and so the slots' size, the parts' together a block's.
+   const kv::SlotFormat kvFormat(kvLayout);
+diff --git a/runtime/engine/Status.cpp b/runtime/engine/Status.cpp
+index 576c220..7b34330 100644
+--- a/runtime/engine/Status.cpp
++++ b/runtime/engine/Status.cpp
+@@ -431,8 +431,10 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
+     w.object("kv", [&] {
+       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
+           .field("format", kv::formatName(kvFormat))
+-          .field("quantization", kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
+-          .field("scale_type", kvFormat == kv::Format::Int8 ? "float32" : "none")
++          .field("quantization", kvFormat == kv::Format::Int8        ? "symmetric_int8"
++                                 : kvFormat == kv::Format::TurboInt4 ? "turbo_int4_wht256_clipped_least_squares"
++                                                                     : "none")
++          .field("scale_type", kvFormat == kv::Format::Int8 || kvFormat == kv::Format::TurboInt4 ? "float32" : "none")
+           .field("key_layout", "token_major")
+           .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
+     });
+diff --git a/runtime/main.mm b/runtime/main.mm
+index dac0183..a6b6ba4 100644
+--- a/runtime/main.mm
++++ b/runtime/main.mm
+@@ -147,7 +147,7 @@ void printUsage(std::string_view executable) {
+       "usage: " + command +
+       " serve-native MODEL_DIRECTORY"
+       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
+-      " [--kv-format int8|bf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
++      " [--kv-format int8|bf16|turbo-int4] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
+       " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
+       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
+       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
+diff --git a/runtime/metal/MetalBackend.mm b/runtime/metal/MetalBackend.mm
+index e7d91da..83e489a 100644
+--- a/runtime/metal/MetalBackend.mm
++++ b/runtime/metal/MetalBackend.mm
+@@ -333,6 +333,62 @@ throw MetalBackendError(
+     return library;
+ }
+ 
++// The kernels of a runtime-Metal build (RUNTIME_METAL=1 in the Makefile): a
++// directory of flattened kernel sources, one .metal per production kernel file
++// (dev/tools/flatten_metal.py), each compiled here with the system's runtime
++// Metal compiler, concurrently, as the offline build compiles them: Metal 4.0
++// and the compiler's default math mode. macOS caches the compiled libraries,
++// so only the first start after a kernel change pays the full compile. Each
++// function name maps to the library that defines it.
++NSDictionary<NSString *, id<MTLLibrary>> *compileKernelSources(id<MTLDevice> device,
++                                                               const std::string &sourceDirectory) {
++    NSString *directoryPath = checkedNSString(sourceDirectory, "kernel source directory");
++    NSError *error = nil;
++    NSArray<NSString *> *entries =
++        [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directoryPath error:&error];
++    if (!entries)
++        throw MetalBackendError("unable to list kernel sources in " + sourceDirectory + ": " +
++                                errorDescription(error));
++    NSMutableArray<NSString *> *sourcePaths = [NSMutableArray array];
++    for (NSString *entry in [entries sortedArrayUsingSelector:@selector(compare:)])
++        if ([entry.pathExtension isEqualToString:@"metal"])
++            [sourcePaths addObject:[directoryPath stringByAppendingPathComponent:entry]];
++    if (sourcePaths.count == 0) throw MetalBackendError("no kernel sources in " + sourceDirectory);
++    const NSUInteger sourceCount = sourcePaths.count;
++    NSMutableArray *compileResults = [NSMutableArray arrayWithCapacity:sourceCount];
++    for (NSUInteger index = 0; index < sourceCount; ++index) [compileResults addObject:[NSNull null]];
++    dispatch_apply(sourceCount, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t index) {
++        @autoreleasepool {
++            NSError *compileError = nil;
++            NSString *source = [NSString stringWithContentsOfFile:sourcePaths[index]
++                                                         encoding:NSUTF8StringEncoding
++                                                            error:&compileError];
++            id compileResult = compileError;
++            if (source) {
++                MTLCompileOptions *options = [MTLCompileOptions new];
++                options.languageVersion = MTLLanguageVersion4_0;
++                id<MTLLibrary> compiled = [device newLibraryWithSource:source options:options error:&compileError];
++                compileResult = compiled ? (id)compiled : (id)compileError;
++            }
++            @synchronized(compileResults) {
++                compileResults[index] = compileResult ? compileResult : [NSNull null];
++            }
++        }
++    });
++    NSMutableDictionary<NSString *, id<MTLLibrary>> *librariesByFunctionName = [NSMutableDictionary dictionary];
++    for (NSUInteger index = 0; index < sourceCount; ++index) {
++        id compileResult = compileResults[index];
++        if (![compileResult conformsToProtocol:@protocol(MTLLibrary)])
++            throw MetalBackendError("unable to compile " + std::string(sourcePaths[index].UTF8String) + ": " +
++                                    errorDescription([compileResult isKindOfClass:[NSError class]]
++                                                         ? (NSError *)compileResult
++                                                         : nil));
++        id<MTLLibrary> compiled = compileResult;
++        for (NSString *functionName in compiled.functionNames) librariesByFunctionName[functionName] = compiled;
++    }
++    return librariesByFunctionName;
++}
++
+ // The pipeline of function `name` of `source` at these function constants,
+ // and with `stagedExpertTiles` (an instrumented backend's,
+ // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
+@@ -1368,6 +1424,15 @@ void capture(std::span<const ComputeDispatch> dispatches) {
+     // Allocations hold it weakly: they may outlive the backend.
+     std::shared_ptr<Residency> residency;
+     __strong id<MTLLibrary> library = nil;
++    // A runtime-Metal build's libraries by the functions they define
++    // (compileKernelSources), in place of `library`.
++    __strong NSDictionary<NSString *, id<MTLLibrary>> *librariesByFunctionName = nil;
++    // The library that defines function `name`: the metallib, or the
++    // runtime-compiled source library that holds it (nil for none).
++    id<MTLLibrary> libraryDefining(std::string_view name) const {
++        if (library) return library;
++        return librariesByFunctionName[checkedNSString(name, "function name")];
++    }
+     // Looked up for every dispatch when its command is prepared, which the
+     // GPU may be waiting for; a hit allocates nothing. Used only by the
+     // submitting thread.
+@@ -1485,7 +1550,8 @@ void createPipelines(std::span<const PipelineKeyView> keys) {
+                 @autoreleasepool {
+                     const auto started = AwakeClock::now();
+                     try {
+-                        created[index].pipeline = createPipeline(device, library, requested[index].name,
++                        created[index].pipeline = createPipeline(device, libraryDefining(requested[index].name),
++                                                                 requested[index].name,
+                                                                  requested[index].constants, staged);
+                     } catch (...) {
+                         created[index].failure = std::current_exception();
+@@ -2455,14 +2521,22 @@ CommandTicket submitProfiled(std::span<const ComputeDispatch> dispatches,
+                     DISPATCH_QUEUE_SERIAL,
+                     DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
+ 
+-        impl_->library = loadLibrary(impl_->device, metallibPath);
++        // A directory is a runtime-Metal build's kernel sources.
++        BOOL metallibPathIsDirectory = NO;
++        if ([[NSFileManager defaultManager] fileExistsAtPath:checkedNSString(metallibPath, "metallib path")
++                                                 isDirectory:&metallibPathIsDirectory] &&
++            metallibPathIsDirectory)
++            impl_->librariesByFunctionName = compileKernelSources(impl_->device, metallibPath);
++        else
++            impl_->library = loadLibrary(impl_->device, metallibPath);
+         impl_->hostStepLibraryPath =
+             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
+         // Ending residency dispatches a kernel built here, so no pipeline or
+         // driver program is compiled when a keep-alive lapses.
+         impl_->residency = std::make_shared<Residency>(
+             impl_->device,
+-            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds);
++            impl_->newPipeline(impl_->libraryDefining(Residency::kKickPipeline), Residency::kKickPipeline),
++            residencyKeepAliveSeconds);
+     }
+     impl_->sampleDeviceMemory();
+ }
+@@ -2821,7 +2895,8 @@ throw MetalBackendError(
+ }
+ 
+ bool BackendInstrumentation::hasFunction(const MetalBackend &backend, std::string_view name) {
+-    return [backend.impl_->library.functionNames containsObject:checkedNSString(name, "function name")];
++    return backend.impl_->libraryDefining(name) &&
++           [backend.impl_->libraryDefining(name).functionNames containsObject:checkedNSString(name, "function name")];
+ }
+ 
+ uint64_t BackendInstrumentation::lastCommandBuffers(const MetalBackend &backend) {
+diff --git a/runtime/metal/kernels/common/attention_qkv_prepare.h b/runtime/metal/kernels/common/attention_qkv_prepare.h
+index c2c958c..05e38e4 100644
+--- a/runtime/metal/kernels/common/attention_qkv_prepare.h
++++ b/runtime/metal/kernels/common/attention_qkv_prepare.h
+@@ -77,7 +77,14 @@ inline void full_qkv_storage_phase(
+                                           : bfloat(second * cosine + first * sine);
+     }
+   }
++  // turbo-int4 attends in the basis its pages hold keys and values in: the
++  // query rotates by the same R (turbo_int4_kv.h), its bf16 row as RoPE left
++  // it, so that every q.k is kept.
++  constexpr bool TurboInt4 = is_same<CacheElement, SplashTurboInt4Kv>::value;
+   if (query) {
++    if constexpr (TurboInt4)
++      result = bfloat(splash_turbo_int4_rotate_threadgroup_row(float(result), maxima, thread_index, lane, simd_group,
++                                                               false));
+     const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
+     queries[((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + sequence_row) *
+                  (QHeads / KHeads) +
+@@ -86,6 +93,11 @@ inline void full_qkv_storage_phase(
+             thread_index] = result;
+     return;
+   }
+-  splash_store_kv_slot<KHeads, HeadDim, CacheElement, ValuesTokenMajor>(
+-      page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group);
++  if constexpr (TurboInt4)
++    splash_store_turbo_int4_slot<KHeads, HeadDim>(page, (sequence.committed_tokens + sequence_row) % SplashKvPageTokens,
++                                                  params.kv, maxima, head_index, result, value, thread_index, lane,
++                                                  simd_group);
++  else
++    splash_store_kv_slot<KHeads, HeadDim, CacheElement, ValuesTokenMajor>(
++        page, sequence, params.kv, maxima, head_index, sequence_row, result, value, thread_index, lane, simd_group);
+ }
+diff --git a/runtime/metal/kernels/common/attention_store.h b/runtime/metal/kernels/common/attention_store.h
+index 84cd455..abe9a55 100644
+--- a/runtime/metal/kernels/common/attention_store.h
++++ b/runtime/metal/kernels/common/attention_store.h
+@@ -3,6 +3,7 @@
+ #include "metal/abi/PagedAttention.h"
+ #include "metal/kernels/common/kv_extent.h"
+ #include "metal/kernels/common/kv_paging.h"
++#include "metal/kernels/common/turbo_int4_kv.h"
+ #include <metal_stdlib>
+ 
+ using namespace metal;
+@@ -23,9 +24,11 @@ using namespace metal;
+ 
+ // The scratch of a row's scale reductions, by CacheElement: a maximum per
+ // simdgroup of the HeadDim threads for the keys and then the values, for
+-// INT8; BF16 has none.
++// INT8; BF16 has none; turbo-int4 stages the key and value rows (and a query
++// head's row for its rotation) whole (turbo_int4_kv.h).
+ #define SPLASH_STORE_MAXIMA_int8_t(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32)];
+ #define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
++#define SPLASH_STORE_MAXIMA_SplashTurboInt4Kv(HeadDim) threadgroup float maxima[2 * (HeadDim)];
+ 
+ // The largest magnitude of each of the threadgroup's two values, keys' first
+ // in `maxima`, values' after them: every thread's, through a maximum per
+diff --git a/runtime/metal/kernels/common/kv_extent.h b/runtime/metal/kernels/common/kv_extent.h
+index 2351aba..b625f5d 100644
+--- a/runtime/metal/kernels/common/kv_extent.h
++++ b/runtime/metal/kernels/common/kv_extent.h
+@@ -22,19 +22,43 @@ inline device uchar *splash_kv_extent(SplashKvPage page, uint index) {
+   return reinterpret_cast<device uchar *>(page - index);
+ }
+ 
++// The CacheElement of turbo-int4 pages (kv::Format::TurboInt4,
++// turbo_int4_kv.h): a tag, as their bytes hold two 4-bit codes each.
++struct SplashTurboInt4Kv {};
++
++// How a format's pages hold their elements: the storage unit, the elements a
++// unit holds, whether an fp32 scale per (token, head) decodes them, and the
++// element a threadgroup stage of them holds (sparse_attention_tile.h). INT8
++// and BF16 store their elements themselves; turbo-int4 two codes a byte,
++// which a stage holds as INT8 codes.
++template <typename CacheElement> struct SplashKvStorage {
++  using Unit = CacheElement;
++  using StageElement = CacheElement;
++  static constexpr constant uint ElementsPerUnit = 1;
++  static constexpr constant bool Quantized = is_same<CacheElement, int8_t>::value;
++};
++template <> struct SplashKvStorage<SplashTurboInt4Kv> {
++  using Unit = uchar;
++  using StageElement = int8_t;
++  static constexpr constant uint ElementsPerUnit = 2;
++  static constexpr constant bool Quantized = true;
++};
++
+ // One page's bytes of keys (or values) and of their scales in one layer.
+ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvPageBytes {
+-  static constexpr constant bool Quantized = is_same<CacheElement, int8_t>::value;
++  using Storage = SplashKvStorage<CacheElement>;
++  static constexpr constant bool Quantized = Storage::Quantized;
+   static constexpr constant uint Data =
+-      KVHeads * SplashKvPageTokens * HeadDim * sizeof(CacheElement);
++      KVHeads * SplashKvPageTokens * HeadDim * sizeof(typename Storage::Unit) / Storage::ElementsPerUnit;
+   static constexpr constant uint Scale =
+       Quantized ? KVHeads * SplashKvPageTokens * sizeof(float) : 0;
+ };
+ 
+ // One KV head's slab of each tensor of a page; BF16 has no scales.
+ template <typename CacheElement> struct SplashKvPageTensors {
+-  device CacheElement *keys;
+-  device CacheElement *values;
++  using Unit = typename SplashKvStorage<CacheElement>::Unit;
++  device Unit *keys;
++  device Unit *values;
+   device float *key_scales;
+   device float *value_scales;
+ };
+@@ -58,13 +82,16 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
+                                              SPLASH_KV_VALUE_SCALES, 0)) {}
+ 
+   SplashKvPageTensors<CacheElement> page(SplashKvPage entry) const {
++    using Storage = SplashKvStorage<CacheElement>;
++    using Unit = typename Storage::Unit;
+     const uint index = splash_kv_page_index(entry);
+     device uchar *region = splash_kv_extent(entry, index) + layer_offset;
+     SplashKvPageTensors<CacheElement> tensors{};
+-    tensors.keys = reinterpret_cast<device CacheElement *>(region) +
+-                   splash_kv_key_index<KVHeads, HeadDim>(index, head, 0, 0);
+-    tensors.values = reinterpret_cast<device CacheElement *>(region + values_offset) +
+-                     splash_kv_value_index<KVHeads, HeadDim>(index, head, 0, 0);
++    // A head's slab starts on a whole row, so its first element starts a unit.
++    tensors.keys = reinterpret_cast<device Unit *>(region) +
++                   splash_kv_key_index<KVHeads, HeadDim>(index, head, 0, 0) / Storage::ElementsPerUnit;
++    tensors.values = reinterpret_cast<device Unit *>(region + values_offset) +
++                     splash_kv_value_index<KVHeads, HeadDim>(index, head, 0, 0) / Storage::ElementsPerUnit;
+     if constexpr (Bytes::Quantized) {
+       const ulong scale_index = splash_q8_scale_index<KVHeads>(index, head, 0);
+       tensors.key_scales =
+diff --git a/runtime/metal/kernels/common/kv_path_commit.h b/runtime/metal/kernels/common/kv_path_commit.h
+index 62189c5..78e8256 100644
+--- a/runtime/metal/kernels/common/kv_path_commit.h
++++ b/runtime/metal/kernels/common/kv_path_commit.h
+@@ -3,6 +3,7 @@
+ #include "metal/abi/PagedAttention.h"
+ #include "metal/kernels/common/kv_extent.h"
+ #include "metal/kernels/common/lane_bindings.h"
++#include "metal/kernels/common/turbo_int4_kv.h"
+ 
+ // A decode step's q/k projection writes every row it holds into its page
+ // slot (splash_store_kv_slot, attention_qkv_prepare.h), a lane's at the
+@@ -46,6 +47,19 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
+   }
+ }
+ 
++// The commit of a layout's pages: turbo-int4 rows move as their 128 bytes
++// (splash_turbo_int4_path_commit_phase, turbo_int4_kv.h), INT8 and BF16 ones
++// element by element.
++template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
++inline void splash_path_commit_rows(device const SplashKvPage *page_table, uint path, uint committed,
++                                    SplashKvLayer kv, uint head, uint dimension) {
++  if constexpr (is_same<CacheElement, SplashTurboInt4Kv>::value)
++    splash_turbo_int4_path_commit_phase<KVHeads, HeadDim>(page_table, path, committed, kv, head, dimension);
++  else
++    splash_path_commit_phase<KVHeads, HeadDim, CacheElement, ValuesTokenMajor>(page_table, path, committed, kv,
++                                                                               head, dimension);
++}
++
+ // Grid {regions x KV heads, lanes}; paths: each lane's accepted path, as
+ // acceptance wrote it.
+ #define PAGED_ATTENTION_PATH_COMMIT(Name, Heads, HeadDim, CacheElement, ValuesTokenMajor)                         \
+@@ -59,7 +73,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
+                    uint thread_index [[thread_index_in_threadgroup]]) {                                          \
+     using Bytes = SplashKvPageBytes<Heads, HeadDim, CacheElement>;                                               \
+     const uint lane = group.y;                                                                                   \
+-    splash_path_commit_phase<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
++    splash_path_commit_rows<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                     \
+         SPLASH_LANE_BINDING(lane, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), paths[lane],              \
+         params.committed_tokens[lane],                                                                           \
+         splash_kv_layer(params.extent_pages, Bytes::Data, Bytes::Scale, group.x / Heads), group.x % Heads,       \
+diff --git a/runtime/metal/kernels/common/paged_attention_tile.h b/runtime/metal/kernels/common/paged_attention_tile.h
+index 8932912..1e0bd48 100644
+--- a/runtime/metal/kernels/common/paged_attention_tile.h
++++ b/runtime/metal/kernels/common/paged_attention_tile.h
+@@ -535,9 +535,10 @@ inline float splash_row_sink(uint fused_row, device const float *group_sinks) {
+ // tile's KV head (its GQA group), and none without: the row's query head's
+ // sink is one more key, with no value, of the softmax (the scores' scale
+ // already applied), so it enters the maximum and, after the splits in their
+-// order, the denominator.
++// order, the denominator. The float combine is the row before its bf16
++// rounding, which a turbo-int4 reduce rotates back first (turbo_int4_kv.h).
+ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, class... GroupSinks>
+-inline bfloat splash_attention_combine_splits(
++inline float splash_attention_combine_splits_float(
+     device const float *partials, device const float *statistics, uint active_rows, uint written,
+     ulong head_slot, uint fused_row, uint thread_index,
+     threadgroup float *weights, threadgroup float *group_values,
+@@ -547,7 +548,7 @@ inline bfloat splash_attention_combine_splits(
+   constexpr uint D = HeadDim;
+   static_assert(D >= SPLASH_ATTENTION_MAXIMUM_SPLITS, "a thread per split");
+   if (fused_row / QueryHeadsPerKVHead >= active_rows)
+-    return bfloat(0.0f);
++    return 0.0f;
+   const uint lane = thread_index % 32, sg = thread_index / 32;
+   const ulong stat = ((head_slot + thread_index) * M + fused_row) * 2;
+   const float maximum = thread_index < written ? statistics[stat] : -INFINITY;
+@@ -572,7 +573,18 @@ inline bfloat splash_attention_combine_splits(
+   }
+   if constexpr (Sinks)
+     denominator += fast::exp(sink - row_maximum);
+-  return bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);
++  return denominator > 0.0f ? numerator / denominator : 0.0f;
++}
++
++template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, class... GroupSinks>
++inline bfloat splash_attention_combine_splits(
++    device const float *partials, device const float *statistics, uint active_rows, uint written,
++    ulong head_slot, uint fused_row, uint thread_index,
++    threadgroup float *weights, threadgroup float *group_values,
++    GroupSinks... group_sinks) {
++  return bfloat(splash_attention_combine_splits_float<QueryHeadsPerKVHead, RowsPerTile, HeadDim>(
++      partials, statistics, active_rows, written, head_slot, fused_row, thread_index, weights, group_values,
++      group_sinks...));
+ }
+ 
+ // The sinks of KV head kv_head's query heads (its GQA group) among a
+diff --git a/runtime/metal/kernels/common/sparse_attention_tile.h b/runtime/metal/kernels/common/sparse_attention_tile.h
+index 5d9639e..510c573 100644
+--- a/runtime/metal/kernels/common/sparse_attention_tile.h
++++ b/runtime/metal/kernels/common/sparse_attention_tile.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "metal/kernels/common/paged_attention_tile.h"
++#include "metal/kernels/common/turbo_int4_kv.h"
+ 
+ // Sparse paged attention: a tile of RowsPerTile query rows of one KV head
+ // attends only to the blocks of SPLASH_ATTENTION_BLOCK_TOKENS tokens its block
+@@ -35,9 +36,9 @@ constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+ template <typename CacheElement> struct SplashSparseStep {
+   // A step's staged keys or values take 8 KiB in either format, which leaves
+   // the 96-row tile's scores and probabilities room in 32 KiB: 32 INT8 tokens
+-  // or 16 BF16 ones.
++  // or 16 BF16 ones. turbo-int4 stages INT8 codes, as many as INT8.
+   static constexpr constant uint Blocks =
+-      is_same<CacheElement, int8_t>::value ? 8 : 4;
++      sizeof(typename SplashKvStorage<CacheElement>::StageElement) == 1 ? 8 : 4;
+   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
+ };
+ 
+@@ -85,7 +86,7 @@ template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratc
+   static constexpr constant uint Tokens = SplashSparseStep<CacheElement>::Tokens;
+   uint entries[Blocks];
+   SplashKvPage pages[Blocks];
+-  alignas(16) CacheElement stage[Tokens * HeadDim];
++  alignas(16) typename SplashKvStorage<CacheElement>::StageElement stage[Tokens * HeadDim];
+   alignas(16) float key_scales[Tokens];
+   alignas(16) float value_scales[Tokens];
+   alignas(16) float scores[M * Tokens];
+@@ -108,14 +109,36 @@ inline uint splash_sparse_place(threadgroup const uint *entries, threadgroup con
+ 
+ // Copies one tensor's rows of the step's tokens (keys or values, both
+ // token-major) into the stage, 16 bytes a thread at a time; tokens of a slot
+-// past the list's end are zero, so that their products are too.
++// past the list's end are zero, so that their products are too. A turbo-int4
++// page's 16 bytes are 32 codes, which go into the stage as INT8 codes.
+ template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located>
+ inline void splash_sparse_gather(
+-    threadgroup CacheElement *stage, threadgroup const uint *entries,
++    threadgroup typename SplashKvStorage<CacheElement>::StageElement *stage, threadgroup const uint *entries,
+     threadgroup const SplashKvPage *pages, threadgroup const uint *places,
+     const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing, bool values,
+     uint thread_index) {
+   constexpr uint D = HeadDim;
++  if constexpr (is_same<CacheElement, SplashTurboInt4Kv>::value) {
++    constexpr uint PackedRowChunks = D / 2 / 16;
++    for (uint chunk = thread_index; chunk < Tokens * PackedRowChunks; chunk += 256) {
++      const uint token = chunk / PackedRowChunks;
++      const uint slot = token / SplashSparseBlockTokens;
++      uint4 packed = 0;
++      if (entries[slot] != SplashSparseNoEntry) {
++        const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
++                                token % SplashSparseBlockTokens;
++        const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
++        device const uchar *row = (values ? tensors.values : tensors.keys) + ulong(page_token) * (D / 2);
++        packed = reinterpret_cast<device const uint4 *>(row)[chunk % PackedRowChunks];
++      }
++      uint4 first_codes, second_codes;
++      splash_turbo_int4_unpack(packed, first_codes, second_codes);
++      threadgroup uint4 *staged_row = reinterpret_cast<threadgroup uint4 *>(stage + token * D);
++      staged_row[2 * (chunk % PackedRowChunks)] = first_codes;
++      staged_row[2 * (chunk % PackedRowChunks) + 1] = second_codes;
++    }
++    return;
++  } else {
+   constexpr uint RowChunks = D * sizeof(CacheElement) / 16;
+   for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256) {
+     const uint token = chunk / RowChunks;
+@@ -131,6 +154,7 @@ inline void splash_sparse_gather(
+     }
+     reinterpret_cast<threadgroup uint4 *>(stage + token * D)[chunk % RowChunks] = data;
+   }
++  }
+ }
+ 
+ // One softmax lane of a step: eight consecutive tokens (two blocks) of one
+@@ -253,7 +277,8 @@ inline void splash_sparse_attention_tile(
+   constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
+   constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
+   constexpr ushort D = HeadDim;
+-  constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
++  constexpr bool Quantized = SplashKvStorage<CacheElement>::Quantized;
++  using StageElement = typename SplashKvStorage<CacheElement>::StageElement;
+   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
+   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
+   const uint per_split = splash_sparse_split_entries(count, splits);
+@@ -271,7 +296,7 @@ inline void splash_sparse_attention_tile(
+   auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+   auto pt = tensor(scratch.probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+   // The stage holds the step's keys, then its values, both [token][dimension].
+-  tensor<threadgroup CacheElement, dextents<int, 2>, tensor_inline> kv_stage(
++  tensor<threadgroup StageElement, dextents<int, 2>, tensor_inline> kv_stage(
+       scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+   auto q0 = qt.slice<D, M>(0, 0);
+   auto p0 = pt.template slice<N, M>(0, 0);
+diff --git a/runtime/metal/kernels/common/turbo_int4_kv.h b/runtime/metal/kernels/common/turbo_int4_kv.h
+new file mode 100644
+index 0000000..9165e04
+--- /dev/null
++++ b/runtime/metal/kernels/common/turbo_int4_kv.h
+@@ -0,0 +1,242 @@
++#pragma once
++
++#include "metal/kernels/common/kv_extent.h"
++#include <metal_stdlib>
++
++using namespace metal;
++
++// turbo-int4 KV pages (kv::Format::TurboInt4), TurboQuant (arXiv 2504.19874)
++// mapped onto int4 codes: each 256-wide head vector of keys or values, after
++// RoPE, is rotated by a randomized Hadamard transform R = S2 H256 S1 (H256 the
++// normalized Walsh-Hadamard transform, S1 and S2 fixed random signs), which
++// spreads any outlier channel over the whole head, and then quantized with all
++// 16 int4 codes (-8..7) and one fp32 scale per (token, KV head), stored where
++// INT8 keeps its scale. Decoding is code x scale, INT8's decode with smaller
++// codes. A rotation keeps dot products, so the queries are rotated by R before
++// attention and each attention output row by R^T after it.
++//
++// Packing: two codes a byte, element 2i in the low nibble of byte i (two's
++// complement, MPP's int4b_format order), 128 bytes a row, keys and values
++// token-major. The math and packing are those of our Splash 1.2.1 port
++// (patches/0003, cache revision r2), bit for bit.
++
++// The rotation acts on whole 256-dimension heads.
++constant constexpr uint SplashTurboInt4HeadDimension = 256;
++constant constexpr uint SplashTurboInt4RowBytes = SplashTurboInt4HeadDimension / 2;
++// Each rotated row is clipped at this many RMS before quantizing. A change
++// alters stored pages: bump kv::turboInt4QuantizerRevision (ops/PagedKv.hpp).
++constant constexpr float SplashTurboInt4ClipRms = 2.7f;
++
++// The random signs S1 and S2 (Python random.Random(250419874)), a set bit
++// negative: element 32r + l is bit l of word r, the strided layout in which
++// lane l of a simdgroup holds elements l, l + 32, ..., l + 224.
++constant constexpr uint SplashTurboInt4FirstSigns[8] = {
++    0xa097d901u, 0xa038e573u, 0xca2221ffu, 0x45093648u,
++    0x290f5046u, 0x0de9bed1u, 0x012987dbu, 0xa51d810eu};
++constant constexpr uint SplashTurboInt4SecondSigns[8] = {
++    0x5c73128au, 0x6cc37310u, 0xc8bab385u, 0xd9d9ff54u,
++    0x63ee4d71u, 0xa2b23130u, 0x32884643u, 0xb6e6c2f6u};
++
++inline float splash_turbo_int4_sign(constant const uint *sign_words, uint register_index, uint lane) {
++  return (sign_words[register_index] >> lane) & 1u ? -1.0f : 1.0f;
++}
++
++// The normalized 256-point Walsh-Hadamard transform of one head vector held
++// strided across a simdgroup (x[r] is element 32r + lane). Strides below 32
++// pair lanes, strides 32, 64 and 128 pair a lane's own registers; the
++// butterflies commute.
++inline void splash_turbo_int4_hadamard(thread float (&x)[8], uint lane) {
++#pragma unroll
++  for (uint stride = 1; stride < 32; stride <<= 1) {
++    const bool upper_half = lane & stride;
++#pragma unroll
++    for (uint register_index = 0; register_index < 8; ++register_index) {
++      const float partner = simd_shuffle_xor(x[register_index], ushort(stride));
++      x[register_index] = upper_half ? partner - x[register_index] : x[register_index] + partner;
++    }
++  }
++#pragma unroll
++  for (uint register_stride = 1; register_stride < 8; register_stride <<= 1) {
++#pragma unroll
++    for (uint register_index = 0; register_index < 8; ++register_index) {
++      if (register_index & register_stride)
++        continue;
++      const float first = x[register_index], second = x[register_index + register_stride];
++      x[register_index] = first + second;
++      x[register_index + register_stride] = first - second;
++    }
++  }
++  constexpr float inverse_square_root_of_256 = 0.0625f;
++#pragma unroll
++  for (uint register_index = 0; register_index < 8; ++register_index)
++    x[register_index] *= inverse_square_root_of_256;
++}
++
++// R = S2 H S1 (keys and values when stored, queries before attention) or
++// R^T = S1 H S2 (the attention output), in place.
++inline void splash_turbo_int4_rotate(thread float (&x)[8], uint lane, bool inverse) {
++  constant const uint *first_signs = inverse ? SplashTurboInt4SecondSigns : SplashTurboInt4FirstSigns;
++  constant const uint *second_signs = inverse ? SplashTurboInt4FirstSigns : SplashTurboInt4SecondSigns;
++#pragma unroll
++  for (uint register_index = 0; register_index < 8; ++register_index)
++    x[register_index] *= splash_turbo_int4_sign(first_signs, register_index, lane);
++  splash_turbo_int4_hadamard(x, lane);
++#pragma unroll
++  for (uint register_index = 0; register_index < 8; ++register_index)
++    x[register_index] *= splash_turbo_int4_sign(second_signs, register_index, lane);
++}
++
++// Rotates a head row that a threadgroup of 256 threads holds one element a
++// thread (`element`, thread `dimension`'s) through `staging` (256 floats of
++// threadgroup memory): simdgroup 0 rotates it, every thread returns its
++// element of the result. Every thread of the threadgroup must call it.
++inline float splash_turbo_int4_rotate_threadgroup_row(float element, threadgroup float *staging, uint dimension,
++                                                      uint lane, uint simd_group, bool inverse) {
++  staging[dimension] = element;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (simd_group == 0) {
++    float x[8];
++#pragma unroll
++    for (uint register_index = 0; register_index < 8; ++register_index)
++      x[register_index] = staging[32 * register_index + lane];
++    splash_turbo_int4_rotate(x, lane, inverse);
++#pragma unroll
++    for (uint register_index = 0; register_index < 8; ++register_index)
++      staging[32 * register_index + lane] = x[register_index];
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  return staging[dimension];
++}
++
++// Rotates, quantizes and packs one row held strided by one simdgroup (x[r] is
++// element 32r + lane), writing its 128 bytes at `row` and returning its scale
++// (in every lane). All 16 codes: the step covers min(clip x rms, max |x|) over
++// 8 levels, signed so that the side of the larger magnitude gets the 8th
++// level (-8); codes are rint(x / step) within -8..7, and the scale is then
++// refit by least squares over the codes, sum(x c) / sum(c c). A zero row
++// stores zero codes and a zero scale.
++inline float splash_turbo_int4_quantize_row(thread float (&x)[8], device uchar *row, uint lane) {
++  splash_turbo_int4_rotate(x, lane, false);
++  float lane_positive_maximum = 0.0f, lane_negative_maximum = 0.0f, lane_square_sum = 0.0f;
++#pragma unroll
++  for (uint register_index = 0; register_index < 8; ++register_index) {
++    lane_positive_maximum = max(lane_positive_maximum, x[register_index]);
++    lane_negative_maximum = max(lane_negative_maximum, -x[register_index]);
++    lane_square_sum += x[register_index] * x[register_index];
++  }
++  const float positive_maximum = simd_max(lane_positive_maximum);
++  const float negative_maximum = simd_max(lane_negative_maximum);
++  const float root_mean_square =
++      sqrt(simd_sum(lane_square_sum) * (1.0f / float(SplashTurboInt4HeadDimension)));
++  const float half_range =
++      min(SplashTurboInt4ClipRms * root_mean_square, max(positive_maximum, negative_maximum)) * 0.125f;
++  const float step = positive_maximum > negative_maximum ? -half_range : half_range;
++  const float inverse_step = half_range > 0.0f ? 1.0f / step : 0.0f;
++  int codes[8];
++  float lane_value_code_sum = 0.0f, lane_code_square_sum = 0.0f;
++#pragma unroll
++  for (uint register_index = 0; register_index < 8; ++register_index) {
++    codes[register_index] = clamp(int(rint(x[register_index] * inverse_step)), -8, 7);
++    lane_value_code_sum += x[register_index] * float(codes[register_index]);
++    lane_code_square_sum += float(codes[register_index] * codes[register_index]);
++  }
++  const float value_code_sum = simd_sum(lane_value_code_sum);
++  const float code_square_sum = simd_sum(lane_code_square_sum);
++  const float scale = code_square_sum > 0.0f ? value_code_sum / code_square_sum : 0.0f;
++  device uint *row_words = reinterpret_cast<device uint *>(row);
++#pragma unroll
++  for (uint register_index = 0; register_index < 8; ++register_index) {
++    // Lanes 8k..8k+7 hold elements 32r + 8k .. 32r + 8k + 7: one uint.
++    uint word = (uint(codes[register_index]) & 0xFu) << (4 * (lane & 7u));
++    word |= simd_shuffle_xor(word, ushort(1));
++    word |= simd_shuffle_xor(word, ushort(2));
++    word |= simd_shuffle_xor(word, ushort(4));
++    if ((lane & 7u) == 0)
++      row_words[register_index * 4 + lane / 8] = word;
++  }
++  return scale;
++}
++
++// Stores one row's key and value of one KV head in a turbo-int4 page slot:
++// the threadgroup's 256 threads, one dimension each, stage both rows in
++// `staging` (2 x 256 floats of threadgroup memory), then simdgroup 0 rotates,
++// quantizes and packs the key and simdgroup 1 the value. Every thread of the
++// threadgroup must call it.
++template <uint KVHeads, uint HeadDim>
++inline void splash_store_turbo_int4_slot(SplashKvPage page, uint page_token, SplashKvLayer kv,
++                                         threadgroup float *staging, uint head, bfloat key, bfloat value,
++                                         uint dimension, uint lane, uint simd_group) {
++  static_assert(HeadDim == SplashTurboInt4HeadDimension, "turbo-int4 rotates 256-dimension heads");
++  staging[dimension] = float(key);
++  staging[HeadDim + dimension] = float(value);
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (simd_group >= 2)
++    return;
++  const bool stores_value = simd_group == 1;
++  float x[8];
++#pragma unroll
++  for (uint register_index = 0; register_index < 8; ++register_index)
++    x[register_index] = staging[(stores_value ? HeadDim : 0) + 32 * register_index + lane];
++  const SplashKvPageTensors<SplashTurboInt4Kv> slab =
++      SplashKvAddressing<KVHeads, HeadDim, SplashTurboInt4Kv>(kv, head).page(page);
++  device uchar *row = (stores_value ? slab.values : slab.keys) + ulong(page_token) * SplashTurboInt4RowBytes;
++  const float scale = splash_turbo_int4_quantize_row(x, row, lane);
++  if (lane == 0)
++    (stores_value ? slab.value_scales : slab.key_scales)[splash_q8_scale_index<KVHeads>(0, 0, page_token)] = scale;
++}
++
++// One byte lane of sign extension: the int8 value of a two's complement
++// nibble n is ((n ^ 8) + 0x78) ^ 0x80, carry-free within each byte.
++inline uint splash_turbo_int4_sign_extend_nibbles(uint nibbles_in_low_bits_of_bytes) {
++  return ((nibbles_in_low_bits_of_bytes ^ 0x08080808u) + 0x78787878u) ^ 0x80808080u;
++}
++
++// 32 packed codes (16 bytes) as 32 int8 codes in element order (32 bytes),
++// for an INT8 stage: a word's even elements sit in its low nibbles, its odd
++// ones in its high nibbles, and the bytes interleave back.
++inline void splash_turbo_int4_unpack(uint4 packed, thread uint4 &first_codes, thread uint4 &second_codes) {
++  uint unpacked[8];
++#pragma unroll
++  for (uint word_index = 0; word_index < 4; ++word_index) {
++    const uint even_elements = splash_turbo_int4_sign_extend_nibbles(packed[word_index] & 0x0F0F0F0Fu);
++    const uint odd_elements = splash_turbo_int4_sign_extend_nibbles((packed[word_index] >> 4) & 0x0F0F0F0Fu);
++    unpacked[2 * word_index] = (even_elements & 0xFFu) | ((odd_elements & 0xFFu) << 8) |
++                               ((even_elements & 0xFF00u) << 8) | ((odd_elements & 0xFF00u) << 16);
++    unpacked[2 * word_index + 1] = ((even_elements >> 16) & 0xFFu) | ((odd_elements >> 8) & 0xFF00u) |
++                                   ((even_elements >> 8) & 0xFF0000u) | (odd_elements & 0xFF000000u);
++  }
++  first_codes = uint4(unpacked[0], unpacked[1], unpacked[2], unpacked[3]);
++  second_codes = uint4(unpacked[4], unpacked[5], unpacked[6], unpacked[7]);
++}
++
++// Moves a lane's accepted path's rows of one KV head of a turbo-int4 layer
++// region, as splash_path_commit_phase (kv_path_commit.h) does an INT8 one's:
++// thread `dimension` below 128 moves byte `dimension` of each key and value
++// row, thread 0 their scales.
++template <uint KVHeads, uint HeadDim>
++inline void splash_turbo_int4_path_commit_phase(device const SplashKvPage *page_table, uint path, uint committed,
++                                                SplashKvLayer kv, uint head, uint dimension) {
++  static_assert(HeadDim == SplashTurboInt4HeadDimension, "turbo-int4 rotates 256-dimension heads");
++  const SplashKvAddressing<KVHeads, HeadDim, SplashTurboInt4Kv> addressing(kv, head);
++  for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {
++    const uint row = ctz(rows);
++    if (row == depth)
++      continue;
++    const uint from = committed + row, to = committed + depth;
++    const uint source_place = from % SplashKvPageTokens, target_place = to % SplashKvPageTokens;
++    const SplashKvPageTensors<SplashTurboInt4Kv> source = addressing.page(page_table[from / SplashKvPageTokens]);
++    const SplashKvPageTensors<SplashTurboInt4Kv> target = addressing.page(page_table[to / SplashKvPageTokens]);
++    if (dimension < SplashTurboInt4RowBytes) {
++      target.keys[target_place * SplashTurboInt4RowBytes + dimension] =
++          source.keys[source_place * SplashTurboInt4RowBytes + dimension];
++      target.values[target_place * SplashTurboInt4RowBytes + dimension] =
++          source.values[source_place * SplashTurboInt4RowBytes + dimension];
++    }
++    if (dimension == 0) {
++      target.key_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
++          source.key_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
++      target.value_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
++          source.value_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
++    }
++  }
++}
+diff --git a/runtime/metal/kernels/shared/attention_qkv.metal b/runtime/metal/kernels/shared/attention_qkv.metal
+index 3ff4f82..3f9fb07 100644
+--- a/runtime/metal/kernels/shared/attention_qkv.metal
++++ b/runtime/metal/kernels/shared/attention_qkv.metal
+@@ -80,6 +80,11 @@ ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
+ ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, true, float, false)
+ ATTENTION_QKV_FORMATS(_kv2_g12_vt_f32, 24, 2, 256, 32, true, float, true)
+ ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
++// turbo-int4 pages (kv::Format::TurboInt4) of the block-sparse geometries: the
++// keys and values rotated and quantized as they are stored, the queries
++// rotated as they are staged (turbo_int4_kv.h).
++ATTENTION_QKV(attention_turbo_int4_qkv_kv2_g12_vt_f32, 24, 2, 256, 32, true, float, SplashTurboInt4Kv, true)
++ATTENTION_QKV(attention_turbo_int4_qkv_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, SplashTurboInt4Kv, true)
+ ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, true, bfloat, false)
+ ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
+ // Four KV heads of 128 dimensions without an output gate, their whole heads
+diff --git a/runtime/metal/kernels/shared/kv_path_commit.metal b/runtime/metal/kernels/shared/kv_path_commit.metal
+index 00ad217..9568c7e 100644
+--- a/runtime/metal/kernels/shared/kv_path_commit.metal
++++ b/runtime/metal/kernels/shared/kv_path_commit.metal
+@@ -13,4 +13,5 @@ PAGED_ATTENTION_PATH_COMMIT(attention_q8_commit_kv4_d128, 4, 128, int8_t, false)
+ PAGED_ATTENTION_PATH_COMMIT(attention_bf16_commit_kv4_d128, 4, 128, bfloat, false)
+ PAGED_ATTENTION_PATH_COMMIT(attention_q8_commit_kv2_vt, 2, 256, int8_t, true)
+ PAGED_ATTENTION_PATH_COMMIT(attention_bf16_commit_kv2_vt, 2, 256, bfloat, true)
++PAGED_ATTENTION_PATH_COMMIT(attention_turbo_int4_commit_kv2_vt, 2, 256, SplashTurboInt4Kv, true)
+ #undef PAGED_ATTENTION_PATH_COMMIT
+diff --git a/runtime/metal/kernels/shared/sparse_attention.metal b/runtime/metal/kernels/shared/sparse_attention.metal
+index 22d17b0..34cd877 100644
+--- a/runtime/metal/kernels/shared/sparse_attention.metal
++++ b/runtime/metal/kernels/shared/sparse_attention.metal
+@@ -226,6 +226,12 @@ SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t)
+ SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat)
+ SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t)
+ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
++// turbo-int4 pages (kv::Format::TurboInt4, turbo_int4_kv.h): the INT8 tile on
++// the codes the gather unpacks, against queries the q/k projection rotated.
++SPARSE_SPLIT(attention_turbo_int4_sparse_kv2_g12_vt, 2, 12, 256, SplashTurboInt4Kv)
++SPARSE_LOCATED_SPLIT(attention_turbo_int4_sparse_located_kv2_g12_vt, 2, 12, 256, SplashTurboInt4Kv)
++SPARSE_SPLIT(attention_turbo_int4_sparse_kv2_g8_vt, 2, 8, 256, SplashTurboInt4Kv)
++SPARSE_LOCATED_SPLIT(attention_turbo_int4_sparse_located_kv2_g8_vt, 2, 8, 256, SplashTurboInt4Kv)
+ #undef SPARSE_LOCATED_SPLIT
+ #undef SPARSE_SPLIT
+ #undef SPARSE_SPLIT_BODY
+@@ -284,3 +290,61 @@ SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256)
+ SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
+ #undef SPARSE_REDUCE
+ #undef SPARSE_REDUCE_KERNEL
++
++// The reduce of turbo-int4 splits, whose partials lie in the rotated basis of
++// its pages' values (turbo_int4_kv.h): the combined float row rotates back by
++// R^T before its bf16 rounding and its gate, which act in the model's basis.
++// Bindings as SPARSE_REDUCE_KERNEL's.
++#define SPARSE_TURBO_INT4_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Table)      \
++  kernel void Name(                                                            \
++      device const float *partials [[buffer(0)]],                              \
++      device const float *statistics [[buffer(1)]],                            \
++      device const bfloat *packed_qkv [[buffer(2)]],                           \
++      device bfloat *hidden [[buffer(3)]],                                     \
++      device bfloat *table [[buffer(4)]],                                      \
++      device float *sums [[buffer(5)]],                                        \
++      device const SplashLaneRows *layout [[buffer(6)]],                       \
++      device const uint *counts [[buffer(7)]],                                 \
++      constant SplashAttentionParams &params [[buffer(8)]],                    \
++      uint3 group [[threadgroup_position_in_grid]],                            \
++      uint thread_index [[thread_index_in_threadgroup]],                       \
++      uint lane [[thread_index_in_simdgroup]],                                 \
++      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
++    constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
++    threadgroup float weights[SplashAttentionMaximumSplits];                   \
++    threadgroup float group_values[HeadDim / 32];                              \
++    threadgroup bfloat pairs[HeadDim];                                         \
++    threadgroup float rotation[HeadDim];                                       \
++    const uint s = splash_attention_sequence_of_tile(params, group.z);         \
++    constant SplashAttentionSequence &sequence = params.sequence[s];           \
++    const uint fused_row = group.y, tile_index = group.z - sequence.first_tile; \
++    const SplashAttentionRows rows = splash_attention_rows(layout, params, s); \
++    const SplashAttentionTile tile = splash_attention_tile<Heads, Group,       \
++        HeadDim>(params, sequence, rows, group.x, tile_index);                 \
++    if (!tile.active || fused_row >= Rows * Group || thread_index >= HeadDim)  \
++      return;                                                                  \
++    const uint count = splash_sparse_list_count(                               \
++        counts, sequence.block_stride, sequence.block_list + tile_index,       \
++        tile.first_position, tile.active_rows);                                \
++    const float rotated = splash_attention_combine_splits_float<Group, Rows,   \
++        HeadDim>(partials, statistics, tile.active_rows,                       \
++                 splash_sparse_written_splits(count, tile.splits),             \
++                 tile.first_slot, fused_row, thread_index, weights,            \
++                 group_values);                                                \
++    const bfloat value = bfloat(splash_turbo_int4_rotate_threadgroup_row(      \
++        rotated, rotation, thread_index, lane, simd_group, true));             \
++    const SplashAttentionOutput place = splash_attention_output(               \
++        params, s, rows,                                                       \
++        tile.first_position - sequence.committed_tokens + fused_row / Group);  \
++    splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table>(   \
++        value, packed_qkv, hidden, table, sums, place.packed, place.output,    \
++        group.x * Group + fused_row % Group, thread_index, place.writes,       \
++        pairs);                                                                \
++  }
++#define SPARSE_TURBO_INT4_REDUCE(Name, Heads, Group, HeadDim)                  \
++  SPARSE_TURBO_INT4_REDUCE_KERNEL(Name, Heads, Group, HeadDim, false)          \
++  SPARSE_TURBO_INT4_REDUCE_KERNEL(Name##_table16, Heads, Group, HeadDim, true)
++SPARSE_TURBO_INT4_REDUCE(attention_turbo_int4_sparse_reduce_kv2_g12_vt, 2, 12, 256)
++SPARSE_TURBO_INT4_REDUCE(attention_turbo_int4_sparse_reduce_kv2_g8_vt, 2, 8, 256)
++#undef SPARSE_TURBO_INT4_REDUCE
++#undef SPARSE_TURBO_INT4_REDUCE_KERNEL
+diff --git a/runtime/ops/AttentionPlanning.hpp b/runtime/ops/AttentionPlanning.hpp
+index 698ca39..5c8eb87 100644
+--- a/runtime/ops/AttentionPlanning.hpp
++++ b/runtime/ops/AttentionPlanning.hpp
+@@ -23,7 +23,14 @@
+ namespace splash::ops {
+ 
+ // A layout's KV format, as the kernels' names hold it.
+-inline std::string kernelFormat(kv::Layout layout) { return layout.format == kv::Format::BFloat16 ? "bf16" : "q8"; }
++inline std::string kernelFormat(kv::Layout layout) {
++  switch (layout.format) {
++  case kv::Format::BFloat16: return "bf16";
++  case kv::Format::TurboInt4: return "turbo_int4";
++  case kv::Format::Int8: break;
++  }
++  return "q8";
++}
+ 
+ // The workspace of `rows` fused rows' partials and statistics.
+ inline AttentionWorkspace attentionWorkspace(uint64_t rows, uint32_t headDimension) {
+diff --git a/runtime/ops/PagedAttention.cpp b/runtime/ops/PagedAttention.cpp
+index 6abdd0a..58c3c69 100644
+--- a/runtime/ops/PagedAttention.cpp
++++ b/runtime/ops/PagedAttention.cpp
+@@ -277,8 +277,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
+   plan.splitPipeline_ =
+       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
+-  plan.reducePipeline_ =
+-      kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
++  // A turbo-int4 reduce rotates each row back from its pages' basis
++  // (kernels/common/turbo_int4_kv.h); the other formats share one.
++  const std::string reduceName = layout.format == kv::Format::TurboInt4 ? kernelFormat(layout) + "_sparse_reduce"
++                                 : sparse                                ? std::string("sparse_reduce")
++                                                                         : std::string("reduce");
++  plan.reducePipeline_ = kernelName(reduceName, suffix + (kernel.sinks ? "_sinks" : ""));
+   group(plan);
+   return plan;
+ }
+diff --git a/runtime/ops/PagedKv.hpp b/runtime/ops/PagedKv.hpp
+index 69f0373..70043a4 100644
+--- a/runtime/ops/PagedKv.hpp
++++ b/runtime/ops/PagedKv.hpp
+@@ -16,20 +16,34 @@ namespace splash::kv {
+ 
+ // Selected once for a runtime and its entire page pool. Weight storage is
+ // independent of the KV format; requests never change it while serving.
+-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
++// TurboInt4 is TurboQuant mapped onto int4 codes
++// (metal/kernels/common/turbo_int4_kv.h): each 256-wide head vector of keys
++// and values is rotated by a randomized Hadamard transform and stored as
++// int4 codes (two a byte) with INT8's fp32 scale per (token, head); queries
++// and outputs rotate in the attention. Half INT8's K/V bytes.
++enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, TurboInt4 = 4 };
+ 
+ [[nodiscard]] constexpr bool validFormat(Format format) noexcept {
+-  return format == Format::Int8 || format == Format::BFloat16;
++  return format == Format::Int8 || format == Format::BFloat16 || format == Format::TurboInt4;
+ }
+ 
+ [[nodiscard]] constexpr std::string_view formatName(Format format) noexcept {
+   switch (format) {
+   case Format::Int8: return "int8";
+   case Format::BFloat16: return "bf16";
++  case Format::TurboInt4: return "turbo-int4";
+   }
+   return "invalid";
+ }
+ 
++// The revision of turbo-int4's store math (rotation, signs, clip, codes,
++// scale fit): a change to what its pages hold bumps it, which renames its
++// persistent caches (engine/RuntimeResources.mm). Revision 2 is our Splash
++// 1.2.1 port's: 16 codes, a clip at 2.7 RMS and a least-squares scale.
++inline constexpr uint32_t kTurboInt4QuantizerRevision = 2;
++// The head dimension its rotation takes.
++inline constexpr uint32_t kTurboInt4HeadDimension = 256;
++
+ [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
+   switch (format) {
+   case Format::Int8:
+@@ -37,6 +51,9 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2 };
+                             : "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major";
+   case Format::BFloat16:
+     return valuesTokenMajor ? "bf16_k_token_major_v_token_major" : "bf16_k_token_major_v_dimension_major";
++  case Format::TurboInt4:
++    return valuesTokenMajor ? "turboquant_wht256_int4_f32_scale_per_token_head_k_token_major_v_token_major"
++                            : "invalid";
+   }
+   return "invalid";
+ }
+@@ -165,8 +182,9 @@ enum class Reads : uint8_t { EveryPage, SelectedBlocks };
+ // dimension-major values.
+ [[nodiscard]] constexpr bool valuesTokenMajorFor(Reads reads) noexcept { return reads == Reads::SelectedBlocks; }
+ 
+-// Physical KV geometry: Page32, either BF16 or per-(token, head) symmetric INT8.
+-// Layer and head counts vary by target.
++// Physical KV geometry: Page32, either BF16, per-(token, head) symmetric INT8,
++// or turbo-int4 (int4 codes with INT8's per-(token, head) scales). Layer and
++// head counts vary by target.
+ struct Layout final {
+   uint32_t attentionLayers = 0;
+   uint32_t kvHeads = 0;
+@@ -195,8 +213,12 @@ struct Layout final {
+   // a block index.
+   // A window bounds some layers but not all, and a block index lives in a
+   // block's one page, so a windowed layout has none.
++  // turbo-int4 has kernels only for the block-sparse readers of 256-wide
++  // heads (metal/kernels/shared/sparse_attention.metal).
+   [[nodiscard]] constexpr bool valid() const noexcept {
+     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
++           (format != Format::TurboInt4 ||
++            (headDimension == kTurboInt4HeadDimension && reads == Reads::SelectedBlocks && valuesTokenMajor)) &&
+            !windowTokens == !windowedLayers &&
+            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
+            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
+@@ -254,17 +276,24 @@ struct Layout final {
+   [[nodiscard]] constexpr uint32_t windowPages() const noexcept {
+     return (windowTokens + kPageTokens - 1) / kPageTokens;
+   }
++  // Whether an fp32 scale per (token, head) decodes each tensor's codes.
++  [[nodiscard]] constexpr bool scaled() const noexcept {
++    return format == Format::Int8 || format == Format::TurboInt4;
++  }
+   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
+-    return format == Format::Int8 ? headDimension : 0;
++    return scaled() ? headDimension : 0;
+   }
+   [[nodiscard]] constexpr uint64_t elementsPerLayerPage() const noexcept {
+     return uint64_t{kPageTokens} * kvHeads * headDimension;
+   }
+   [[nodiscard]] constexpr uint64_t scalesPerTensorLayerPage() const noexcept {
+-    return format == Format::Int8 ? uint64_t{kPageTokens} * kvHeads : 0;
++    return scaled() ? uint64_t{kPageTokens} * kvHeads : 0;
+   }
+-  // Keys and values share one data and one scale geometry per layer page.
++  // Keys and values share one data and one scale geometry per layer page:
++  // a byte an INT8 element, two a BF16 one, half a byte a turbo-int4 code.
+   [[nodiscard]] constexpr uint64_t dataBytesPerLayerPage() const noexcept {
++    if (format == Format::TurboInt4)
++      return elementsPerLayerPage() / 2;
+     return elementsPerLayerPage() * (format == Format::Int8 ? 1 : 2);
+   }
+   [[nodiscard]] constexpr uint64_t scaleBytesPerLayerPage() const noexcept {
+diff --git a/server/serve_options.py b/server/serve_options.py
+index d03e450..345128d 100644
+--- a/server/serve_options.py
++++ b/server/serve_options.py
+@@ -681,9 +681,11 @@ SERVE_OPTIONS = (
+         "--kv-format",
+         "memory",
+         dict(
+-            choices=("int8", "bf16"),
++            choices=("int8", "bf16", "turbo-int4"),
+             default="int8",
+-            help="target KV cache storage (default: int8); bf16 uses more memory",
++            help="target KV cache storage (default: int8); bf16 uses more memory; turbo-int4 "
++            "(block-sparse Qwen4 models only) rotates each head and keeps int4 codes, "
++            "about half int8's KV memory",
+         ),
+         engine=EngineArgument("--kv-format"),
+     ),

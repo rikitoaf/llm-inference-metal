@@ -1,0 +1,204 @@
+diff --git a/server/frontend.py b/server/frontend.py
+index 5854e1f..06a0f24 100644
+--- a/server/frontend.py
++++ b/server/frontend.py
+@@ -2,6 +2,7 @@
+ 
+ import hashlib
+ import json
++import os
+ import secrets
+ import threading
+ from contextlib import contextmanager
+@@ -252,6 +253,16 @@ class Frontend:
+         ):
+             raise ValueError("invalid default_reasoning_effort")
+         self.default_reasoning_effort = default_reasoning_effort
++        # SPLASH_NO_THINK_KEEPS_PREFIX=1 (dsh-qwen-jev, 2026-12-07; ported from our 1.2.1 engine): a thinking-off
++        # request (reasoning_effort "none" or "off", or enable_thinking false) renders as the session's thinking-on
++        # requests do, with the think block closed in the generation prompt. Qwen4's template writes "Reasoning
++        # effort is set to <effort>." on the system turn's first line and keeps past reasoning (preserve_thinking
++        # defaults to true), so that line and the generation prompt are all that differ. Without this a compaction
++        # summary or a runaway steer shared no cached prefix with its session: ~60 s of cold prefill at 115K
++        # tokens instead of ~1 s. The session's effort is the last thinking-on request's (one agent per server,
++        # one request at a time), else the server default, else the template's own.
++        self.no_think_keeps_prefix = os.environ.get("SPLASH_NO_THINK_KEEPS_PREFIX") == "1"
++        self.last_thinking_effort = None
+         if default_thinking_token_budget is not None and (
+             not isinstance(default_thinking_token_budget, int)
+             or isinstance(default_thinking_token_budget, bool)
+@@ -784,6 +795,36 @@ class Frontend:
+                 },
+             )
+ 
++    def _no_think_prefix_keeping(self, chat_template, options):
++        """(the session's thinking-on options, their generation prompt, this
++        request's) when a thinking-off request can render with the thinking-on
++        prefix and a closed think block; None where the template's generation
++        prompts do not allow it."""
++        thinking_on = {
++            name: value for name, value in options.items() if name != "reasoning_effort"
++        }
++        thinking_on["enable_thinking"] = True
++        effort = self.last_thinking_effort or self.default_reasoning_effort
++        if effort not in (None, "none"):
++            thinking_on["reasoning_effort"] = effort
++        opened, _ = chat_template.generation_prompt(thinking_on)
++        closed, _ = chat_template.generation_prompt(options)
++        if not opened or not closed or opened == closed:
++            return None
++        return thinking_on, opened, closed
++
++    def _render_keeping_prefix(self, messages, source, prefix_keeping):
++        """The thinking-on rendering with its generation prompt swapped for the
++        thinking-off one, or None (render as usual) where that fails."""
++        thinking_on, opened, closed = prefix_keeping
++        try:
++            rendered = self._apply_chat_template(messages, source, thinking_on)
++        except TemplateError:
++            return None
++        if not rendered.endswith(opened):
++            return None
++        return rendered[: -len(opened)] + closed
++
+     def _render_prompt(
+         self,
+         prompt,
+@@ -825,9 +866,23 @@ class Frontend:
+                 messages, deadline, check_context=check_context
+             )
+         remaining_request_time(deadline)
++        prefix_keeping = None
++        if options.get("enable_thinking") is True and options.get("reasoning_effort") not in (None, "none"):
++            self.last_thinking_effort = options["reasoning_effort"]
++        elif (
++            self.no_think_keeps_prefix
++            and add_generation_prompt
++            and not images
++            and options.get("enable_thinking") is False
++        ):
++            prefix_keeping = self._no_think_prefix_keeping(chat_template, options)
+         try:
+             try:
+-                rendered = self._apply_chat_template(messages, source, options)
++                rendered = None
++                if prefix_keeping is not None:
++                    rendered = self._render_keeping_prefix(messages, source, prefix_keeping)
++                if rendered is None:
++                    rendered = self._apply_chat_template(messages, source, options)
+             except TemplateError:
+                 # The server's default effort reaches the template as its
+                 # enable_thinking too, which a template may refuse beside the
+diff --git a/dev/tests/server/test_no_think_keeps_prefix.py b/dev/tests/server/test_no_think_keeps_prefix.py
+new file mode 100644
+index 0000000..3437fef
+--- /dev/null
++++ b/dev/tests/server/test_no_think_keeps_prefix.py
+@@ -0,0 +1,107 @@
++"""SPLASH_NO_THINK_KEEPS_PREFIX=1 (dsh-qwen-jev, 2026-12-07): a thinking-off request (an agent's compaction summary or
++runaway steer) renders with its session's thinking-on system prompt and a closed think block, so its tokens extend
++the session's cached prefix instead of diverging at the system turn's effort line."""
++
++import os
++import sys
++import types
++import unittest
++from pathlib import Path
++from unittest import mock
++
++# server_fixtures imports the openai client for its client tests; the release's bundled Python has none, and this
++# test needs none of it.
++if "openai" not in sys.modules:
++    try:
++        import openai  # noqa: F401
++    except ModuleNotFoundError:
++        openai_stub = types.ModuleType("openai")
++        openai_stub.OpenAI = None
++        openai_stub.__path__ = []
++        streaming_stub = types.ModuleType("openai._streaming")
++        streaming_stub.SSEDecoder = None
++        sys.modules.update({"openai": openai_stub, "openai._streaming": streaming_stub})
++
++from dev.tests import server_fixtures as fixtures  # noqa: E402
++
++TEMPLATES = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
++SESSION = [
++    {"role": "system", "content": "You are a coding agent."},
++    {"role": "user", "content": "Fix the failing test."},
++    {"role": "assistant", "content": "I will read the test first.", "reasoning_content": "The test is in tests/."},
++    {"role": "user", "content": "It is tests/test_a.py."},
++]
++SUMMARY_REQUEST = SESSION + [
++    {"role": "assistant", "content": "Done reading.", "reasoning_content": "Now summarise."},
++    {"role": "user", "content": "Summarise the conversation so far."},
++]
++
++
++def common_prefix(first, second):
++    length = 0
++    for a, b in zip(first, second):
++        if a != b:
++            break
++        length += 1
++    return length
++
++
++class NoThinkKeepsPrefixTests(unittest.TestCase):
++    def harness(self, keeps_prefix, template="qwen4"):
++        environment = {"SPLASH_NO_THINK_KEEPS_PREFIX": "1"} if keeps_prefix else {}
++        with mock.patch.dict(os.environ, environment, clear=False):
++            if not keeps_prefix:
++                os.environ.pop("SPLASH_NO_THINK_KEEPS_PREFIX", None)
++            harness = fixtures.Harness(
++                fixtures.FakeRuntime(),
++                tokenizer=fixtures.TemplateTokenizer((TEMPLATES / f"{template}.jinja").read_text()),
++            )
++        self.addCleanup(harness.close)
++        return harness
++
++    def prepare(self, harness, messages, effort):
++        body = fixtures.chat_body(messages=messages, reasoning_effort=effort)
++        return harness.app.prepare(body, deadline=fixtures.FOREVER)
++
++    def rendered(self, harness):
++        messages, options = harness.tokenizer.templates[-1]
++        return harness.tokenizer.renderer.apply_chat_template(messages, **options)
++
++    def test_summary_request_extends_the_session_prefix(self):
++        for template in ("qwen4", "qwen4_gguf"):
++            with self.subTest(template=template):
++                harness = self.harness(True, template)
++                session = self.prepare(harness, SESSION, "high")
++                self.assertTrue(session.thinking)
++                summary = self.prepare(harness, SUMMARY_REQUEST, "none")
++                self.assertFalse(summary.thinking)
++                rendered = self.rendered(harness)
++                self.assertIn("Reasoning effort is set to high.", rendered)
++                self.assertNotIn("Reasoning effort is set to off.", rendered)
++                # Everything but the session's generation prompt is shared.
++                shared = common_prefix(session.prompt_tokens, summary.prompt_tokens)
++                self.assertGreaterEqual(shared, len(session.prompt_tokens) - 16)
++
++    def test_without_the_knob_the_effort_line_differs(self):
++        harness = self.harness(False)
++        session = self.prepare(harness, SESSION, "high")
++        summary = self.prepare(harness, SUMMARY_REQUEST, "none")
++        self.assertFalse(summary.thinking)
++        self.assertIn("Reasoning effort is set to off.", self.rendered(harness))
++        self.assertLess(common_prefix(session.prompt_tokens, summary.prompt_tokens), 32)
++
++    def test_effort_follows_the_last_thinking_request(self):
++        harness = self.harness(True)
++        self.prepare(harness, SESSION, "xhigh")
++        self.prepare(harness, SUMMARY_REQUEST, "off")
++        self.assertIn("Reasoning effort is set to xhigh.", self.rendered(harness))
++
++    def test_no_session_yet_uses_the_template_default(self):
++        harness = self.harness(True)
++        summary = self.prepare(harness, SUMMARY_REQUEST, "none")
++        self.assertFalse(summary.thinking)
++        self.assertIn("Reasoning effort is set to high.", self.rendered(harness))
++
++
++if __name__ == "__main__":
++    unittest.main()

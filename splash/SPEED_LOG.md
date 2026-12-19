@@ -1034,3 +1034,21 @@ Correctness:
   accepted.
 Default: config/stack.env engine → dev-prefill-attn, SPLASH_PREFILL_ATTN_V2=1. `scripts/work --old-prefill` turns it
 off. One run per cell (quick mode); the full run is `splash/tools/prefill_ab.sh ~/prefill-ab`.
+
+## 2026-11-21 — pushed as one commit "adding new functionalities" (10f4380); company content removed from history
+- Scan of the pushed repo: no credentials, no large files (largest 0.4 MB, pack 1.1 MB). The one company item was
+  `scripts/serve-xerj.sh` (five repo names in its index list and a comment) in commit 4ba88a5. The list now lives in
+  the gitignored `workspace/xerj-repos.txt`; the script reads it.
+- History rewritten: 4ba88a5 plus all later work squashed onto eeb70d8 as 10f4380, force-pushed with lease. The
+  remote has only `main` (eeb70d8, 10f4380). Local refs that still contain 4ba88a5 (never pushed):
+  `backup/before-rewrite-20261121`, `speed-usability-2026-11-03`.
+- Engine work exported as `patches/0005-splash-dspine-park-lane-longctx-prefill-attn.patch` (45 files). Applied to
+  a clean splash-src copy it reproduces splash/dev-prefill-attn exactly.
+- README "Daily use" section updated; `.gitignore` adds dsh-home/presets-generated/.
+
+## 2026-12-08 — Qwen4: ISTA's GSQ-RCO IQ3_XXS is the default quant (`MODEL_PROFILE=qwen4`, HANDOFF-QWEN4 E4)
+- Speed A/B on qwen4-hybrid turbo-int4 (`logs/qwen4/kv-ab/20261208-110543/VERDICT.md`): decode 24.02 → 22.71 ms per
+  cycle (−5.5%), 100.7 → 113.7 tok/s; experts in RAM 72% → 77%; prefill equal; needle at 160K found in both.
+- Quality (`logs/qwen4/kv-kl/20261208-123822/VERDICT.md`): ΔNLL +0.0066 ± 0.0164 nats a token, equal.
+- Default: config/stack.env `QWEN4_QUANT=GSQ-RCO-IQ3_XXS` on Splash (UD-IQ3_XXS stays on BACKEND=llama);
+  `QWEN4_QUANT=UD-IQ3_XXS` returns to Unsloth's. Manual: `OPERATE.md`.

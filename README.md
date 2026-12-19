@@ -76,7 +76,7 @@ The full operating guide is [OPERATE.md](OPERATE.md) (flags, compaction, memory,
 | Compaction keeps the cached prefix | `SPLASH_NO_THINK_KEEPS_PREFIX=1` | ~300 s saved per compaction |
 
 `scripts/work` flags: `--no-park`, `--full-verify`, `--old-prefill`, `--production` (splash-src with DFlash2),
-`--compact`, `--max-context N`. Compaction is dynamic: at the context window minus 10K tokens (`DSH_COMPACT_MARGIN`).
+`--compact`, `--max-context N`. Compaction is dynamic: at the context window minus 16K tokens (`DSH_COMPACT_MARGIN`); the window is the server's whole limit.
 
 **Harness** (dsh web preset `config/dsh/presets/lean`, plugins in `plugins/`):
 - codebase-memory-mcp code graph (`DSH_CBM=1`, set by `scripts/work`): built from source, full index, re-indexed 4
@@ -1869,7 +1869,7 @@ MODEL_PROFILE=swift BACKEND=lithos ./scripts/web.sh ~/code/myproject
 BACKEND=lithos ./scripts/run-task.sh workspace/demo "fix the failing test"
 ```
 
-dsh's window follows the server: 174,080 − 8,192 (reply budget) − 4,096 = 161,792 tokens.
+dsh's window follows the server: its whole limit, 174,080 tokens (pi-ai keeps the 8,192-token reply room inside it).
 
 The first start writes the packed weights (~12 GiB, ~1 min) under `~/.cache/lithos-metal/packs`; another context size
 packs again (the RoPE tables follow it). Knobs in `config/stack.env`: `LITHOS_MODEL` (default: the profile's GGUF),
@@ -1950,3 +1950,361 @@ The next work, if lithos is to beat Splash, is prefill (`gguf_mm`) and the verif
 **Limits.** lithos's serving path runs with thinking off. No JEV endpoint. The local DSpark drafter is a different
 checkpoint from LithosAI's (block 15, its own tap layers): 3.7 tokens per 8-row step at short context, against Splash's 4.5 with the same file. The 16-core
 config is the 20-core one's engine block (`validation: derived`).
+
+## 35. Qwen4-35B-A3B on upstream Splash 1.7.7 (2026-12-06)
+
+**What.** Unsloth's `Qwen4-35B-A3B-GGUF` (HF commit `85a5118`), quant `UD-IQ3_XXS`. It is a MoE with 35B parameters and
+3B active per token, built from Gated DeltaNet and block-sparse "Qwen Sparse Attention" layers. It has a 20B-value
+n-gram (PLE) table and a native 1M context. Our Splash 1.2.1-based trees, the llama fork and lithos cannot load its
+arch (`qwen4exp`). Upstream Splash supports it from 1.7.x on, so the profile runs the upstream **1.7.7 release**. That is
+the sha256-verified tarball Homebrew's formula installs (`22a2dd6e…`), unpacked in `splash/splash-1.7.7-release/` and
+started through its `splash` wrapper. Homebrew's splash 1.1.0 stays as it is: the venvs of our source builds run on
+its Python, and `brew upgrade` would break them.
+
+**Run it.**
+
+```bash
+MODEL_PROFILE=qwen4 scripts/qwen          # Splash 1.7.7 + Qwen4 UD-IQ3_XXS + RadixArk DFlash2 draft, then dsh
+MODEL_PROFILE=qwen4 scripts/serve-splash.sh   # the server alone
+```
+Recommended (2026-12-06 evening): the hybrid build, with the same speed, turbo-int4 KV and more memory for experts.
+Add `SPLASH_IDLE_STOP=30m` to stop the server after 30 idle minutes, which frees the GPU:
+```bash
+MODEL_PROFILE=qwen4 SPLASH_ENGINE=qwen4-hybrid SPLASH_IDLE_STOP=30m scripts/qwen
+```
+- Status: `MODEL_PROFILE=qwen4 scripts/qwen status`. Stop: `scripts/qwen stop`. Checks: `MODEL_PROFILE=qwen4
+  scripts/doctor.sh`.
+- Round 1 results (`logs/qwen4/tuning/20261206-185335/VERDICT.md`):
+  - The SSD prefix cache is now 64G for qwen4: four 110K sessions came back after a restart in 0.3–0.6 s instead of
+    ~55 s.
+  - Optional per run: `SPLASH_MAX_CONTEXT=262144` (256K; free up to 125K, 200K decodes ~20% slower per step) and
+    `SPLASH_MAX_MEMORY=16G` (0.76 GiB back for apps, decode ~2% slower).
+- Don't start a server while a test script runs (they stop servers between steps).
+
+`MODEL_PROFILE=qwen4` sets `SPLASH_ENGINE=release-1.7.7` (config/stack.env) and serves with the user's settings for
+24 GB (2026-12-06):
+
+| flag | value | why |
+|---|---|---|
+| `--language-only` | always (all profiles) | no vision tower; its memory goes to context and experts |
+| `--max-memory` | `18G` (`SPLASH_MAX_MEMORY`) | Metal ceiling that leaves macOS and the open apps room |
+| `--max-context` | `262144` (`SPLASH_MAX_CONTEXT`; 131072 until 2026-12-07) | one big request is served; dsh compacts under the RAM-resident KV (below) |
+| `--max-concurrent-requests` | `1` | one agent, no memory spikes from parallel requests |
+| `--max-cache-disk` + `--persistent-cache` | `64G` (`SPLASH_CACHE_DISK`; 16G until round 1) | SSD prefix cache kept across restarts |
+| `--idle-release` | `off` | weights stay loaded between agent steps |
+| `--kv-format` | `int8` | the release has int8 and bf16 only; turbo-int4 is being ported (`splash/splash-qwen4/TURBOQUANT-1.7.md`) |
+| `--expert-memory`, `--ple-memory`, `--sparse-kv-memory` | auto (`SPLASH_EXPERT_MEMORY`, `SPLASH_PLE_MEMORY`, `SPLASH_SPARSE_KV_MEMORY`) | auto streams the routed experts and the 11.5 GB PLE table from the SSD when memory is short |
+
+Our engine knobs (draft tree, copy extension, draft head shortlist, default temperature 0.6, park lane) don't exist
+upstream, so they are left empty. Sampling follows Qwen4's published defaults (temperature 1.0, top_p 0.95, top_k 20).
+`SPLASH_ACTIVATIONS=bf16` turns on `--activations bf16`, and `SPLASH_DEFAULT_REASONING_EFFORT` turns on
+`--default-reasoning-effort`.
+
+**Research behind the choice** (`logs/qwen4/`): `research-quant-memory.md` (tensor groups per quant, memory at
+110K/131K, Unsloth KLD: UD-IQ3_XXS 0.076 mean KLD, 90% top-1) and `research-engines.md` (Splash vs llama.cpp vs Strata vs
+MLX). The upstream llama.cpp path (`BACKEND=llama`, `scripts/serve-llama-qwen4.sh`, `llama/QWEN4-LLAMA.md`) was started
+and then stopped at the user's request. It stays switchable but is unfinished.
+
+**First start, measured (2026-12-06 08:45, AC power, High Power mode, but Microsoft Defender at ~450% CPU scanning the
+new 28 GB of model files, so these are lower bounds).** Script: `scripts/qwen4-first-start.sh`. Log:
+`logs/qwen4/first-start/20261206-084548/` (summary.md, status-*.json, requests.jsonl).
+
+| request | prompt (cached) | output | prefill | decode |
+|---|---:|---:|---:|---:|
+| short code prompt, effort low | 43 (0) | 791 | 0.4 s | **137 tok/s** |
+| 29K-token prompt of engine sources, cold | 29,080 (0) | 161 | 14.9 s (**~1,950 tok/s**) | **77 tok/s** |
+| follow-up turn on that prompt | 29,111 (29,056) | 246 | **0.1 s** (prefix cache) | **102 tok/s** |
+
+For scale, the 27B on production Splash: ~50 tok/s agent decode, prefill 340–414 tok/s at 16–58K (sections 31–34). Ready
+45 s after start; weights load in ~1–2 s. A dsh headless task (fix a bug, run the test) completed correctly in 21 s
+wall over 4 steps (`logs/qwen4/dsh-smoke.log`).
+
+**Memory, from /status and the start log:**
+- Routed experts: **7,061 of 10,240 slots resident (68%)** in a 9.87 GiB store; the rest stream from the SSD.
+  Hit rate: decode 97%, prefill 70%.
+- PLE table: 10,986 MiB stays on the SSD with a 198 MiB row cache. Hit rate: decode 31%, prefill 75%.
+- KV: int8 at 353,280 B per 32-token page (~10.8 KB per token). Resident capacity is 147,456 tokens. With
+  `--persistent-cache`, long requests spill KV to the SSD up to 753,649 tokens. The configured cap stays 131,072.
+- `--max-memory 18G` is capped by the engine at **16.8 GiB** (Metal's recommended working set, 17.76 GiB, less a
+  1 GiB margin), so 18G and auto behave the same here.
+- `/status` reported macOS memory pressure "warning" while the apps were open.
+
+**Problems found and fixed:**
+- 1.7.x applies `--max-cache-disk` to its whole cache root, not per namespace. Its first start deleted the 27B's
+  persistent prefix caches (22.6 + 4.2 GiB) in the shared `~/Library/Caches/Splash/prefix-cache`. They're only caches,
+  so the next 27B session prefills cold once. Fix: release engines use their own root, `SPLASH_CACHE_DIR`
+  (default `~/Library/Caches/Splash-1.7/prefix-cache`, passed as `--cache-dir`), and skip `prune_splash_cache.py`.
+- `--ple-memory 0` (from the user's proposed flags) isn't used. The parser takes auto, off (load the whole table) or a
+  size, and the engine refuses sizes below the store's floor. auto keeps the table on the SSD with a row cache of at
+  most a 128K prompt's rows.
+- The start log says Splash 1.1's prepared weights in `~/Library/Caches/Splash/weights` (11.5–12 GiB) are read by
+  nothing now. Only the Homebrew 1.1.0 fallback ever read them. Left in place; the user decides whether to delete them.
+
+**Long context, measured (2026-12-06 09:06–09:28, AC power, High Power mode).** Microsoft Defender used ~200% CPU the
+whole time and never went quiet within the 20-minute wait, so these are lower bounds. Script:
+`scripts/bench-qwen4-splash.sh`. Log: `logs/qwen4/bench/20261206-090621/`. int8 KV, 131,072 context, `reasoning_effort` low.
+
+| request | prompt tokens | cached | prefill | prefill tok/s | decode tok/s | draft acceptance |
+|---|---:|---:|---:|---:|---:|---:|
+| 32K cold | 29,307 | 0 | 14.1 s | 2,085 | 83.9 | 44% |
+| 32K follow-up (+1.9K tool result) | 31,147 | 29,280 | 1.0 s | 1,889 | 98.7 | 41% |
+| 64K cold | 57,788 | 0 | 30.7 s | 1,881 | 80.2 | 38% |
+| 64K follow-up | 59,628 | 57,760 | 1.1 s | 1,699 | 97.6 | 45% |
+| 101K cold | 101,449 | 0 | 54.6 s | 1,857 | 78.3 | 42% |
+| 101K follow-up | 103,289 | 101,440 | 1.3 s | 1,375 | 76.6 | 41% |
+| 101K needle question | 101,472 | 101,440 | 0.1 s | — | 84.6 | 42% |
+
+- Prefill holds at ~1,860–2,085 tok/s from 29K to 101K tokens, about 5× the 27B's 340–414 tok/s. Decode holds at
+  77–99 tok/s, about 1.6–2× the 27B's ~50. An agent step at 100K (cached prefix plus a 2K tool result) prefills in 1.3 s.
+- **Needle at 101K, 50% depth:** the code was recalled correctly. The bench scored it MISSED because the code appeared
+  only in the reasoning: the question had been appended after the still-unanswered summary question, and the model
+  used up its 256 tokens answering both. Fixed in the script: the needle question replaces the summary question, it
+  allows 512 tokens, and the scorer reports "FOUND only in reasoning" separately.
+- The script's 3.4 characters per token made the "110K" request 101K tokens. It now uses 3.7, measured on these
+  sources. Rerun `PROMPT_SIZES=110000,128000 scripts/bench-qwen4-splash.sh` for true ≥110K numbers.
+- **KV is small on this model:** only 10 attention layers × 2 KV heads × 256 dims. int8 costs ~10.8 KB per token, so
+  131K tokens take ~1.4 GB, and resident capacity is 147,456 tokens (1.63 GB). turbo-int4 would free only ~0.75 GB.
+  That's roughly 500 more expert slots, 68% → ~73% resident, by an estimate from the 1.43 MB per slot measured here.
+  Decode already hits 97% of experts, so any gain should show mostly in prefill. The window could go above 131K
+  without memory trouble.
+
+**turbo-int4 (2026-12-06 09:49).** Our port of turbo-int4 KV to 1.7.7 is finished and passes its GPU tests
+(`splash/splash-qwen4`, branch `turboquant-kv`, `patches/0006-splash-1.7.7-turbo-int4-kv.patch`, design in
+`splash/splash-qwen4/TURBOQUANT-1.7.md`). Serve it with:
+
+```bash
+MODEL_PROFILE=qwen4 SPLASH_ENGINE=qwen4-src scripts/serve-splash.sh
+```
+
+That builds from source at start with runtime-compiled Metal. Its `.venv` is the release's Python, with no downloads.
+`SPLASH_KV_FORMAT=int8` gives the same build's baseline. KV per token drops from 11,040 B to ~5,920 B, so ~0.67 GB
+at 131K, which `--expert-memory auto` hands to experts. `scripts/ab-qwen4-kv.sh` compares the arms. The first run's
+results are in `logs/qwen4/kv-ab/20261206-094912/summary.md`; the handoff's section 9e has the details.
+
+**KV A/B result (2026-12-06 09:49–10:04, `logs/qwen4/kv-ab/20261206-094912/`).** AC power, High Power mode,
+Defender at 170–225% CPU. One run per arm, sampling at the model's default temperature, so ±10% is noise.
+
+| | src int8 | src turbo-int4 | release int8 |
+|---|---:|---:|---:|
+| routed experts resident | 7,061 (68%), 10,302 MiB store | **7,496 (73%)**, 10,910 MiB | 7,061 (68%) |
+| resident KV capacity | 147,441 tokens | **163,825** | 147,441 |
+| hot block cache (spilled KV) | 487 MiB | 330 MiB | 487 MiB |
+| short prompt decode, code / explain | 152.7 / 105.4 tok/s | 134.1 / 130.7 | 152.4 / 118.1 |
+| 32K cold: prefill / decode | 15.1 s / 82.8 | 17.2 s / 83.2 | 16.1 s / 84.4 |
+| 110K cold: prefill / decode | 58.5 s / 82.7 | 58.8 s / 89.0 | **55.6 s** / 84.9 |
+| 125K cold: prefill / decode | 79.1 s / 72.1 | 70.6 s / 80.2 | **65.3 s / 90.1** |
+| follow-up (+2K) at 32K / 110K / 125K | 1.1 / 1.4 / 1.6 s | 1.2 / 1.2 / 1.4 s | **1.1 / 1.1 / 1.1 s** |
+| needle at 125K, 50% depth | found | found | found |
+
+- **turbo-int4 vs int8, same build:**
+  - **Memory:** +435 experts resident (68% → 73%) and +16K tokens of resident KV.
+  - **At 125K:** prefill +12% and decode +11%. (Correction, §9h / tuning round: decode time per step was the same; the gain came from draft acceptance in that run.)
+  - **At 110K:** about even.
+  - **At 32K:** prefill -12% (the rotations' cost, or noise).
+  - **Quality:** the needle was recalled at 125K. The kernel tests (`TURBOQUANT-1.7.md`) give attention cosine 0.99999
+    against its own reference.
+- **Kernel-path review (independent, read-only): no bugs.** It found 66 format-dependent site groups (53 host, 12
+  kernel, 1 server). Verdicts: 22 OK paths and 4 REFUSED (unreachable: dense page loop, relative attention,
+  dimension-major values, non-sparse models), and nothing is silently treated as int8 or bf16. Covered: the store,
+  query rotation, sparse split and located split, the gather (sign-extend math checked), every reduce including
+  `_table16`, path commit, rollback, page geometry, memory planning, SSD spill records (2,112 B), history staging,
+  the hot block cache, persistent-cache identity (no cross-restore either way), the indexer, page copies, and DFlash2.
+  Notes, none of them bugs:
+  - The guard is by layout, so Qwen3.8-Flash-Next is admitted too (as designed).
+  - The server doesn't gate the flag; the engine refuses other models after compiling kernels, which wastes time on a
+    runtime-Metal build.
+  - The turbo scale can be negative (every reader multiplies it).
+  - Missing variants (`_sinks`, `_nope`) would fail loudly at pipeline creation.
+- **The release beats both source arms at 110–125K** (prefill 5–20% faster, follow-ups a flat 1.1 s). The source build
+  compiles its Metal at runtime and has no host-step metallib, because Xcode's license is unaccepted. So the qwen4 default
+  stays `release-1.7.7` for now, and turbo-int4 is opt-in (`SPLASH_ENGINE=qwen4-src`).
+- **Next optimization (no Xcode needed):** a hybrid backend. Load the release's precompiled `engine/splash.metallib`
+  (101 MB) and `host-step.metallib` (the same 1.7.7 sources, commit 26e237f) for every stock kernel, and runtime-compile
+  only the turbo-int4 kernels. `MetalBackend.mm` already resolves functions per library (`libraryDefining`,
+  `librariesByFunctionName`), so it's a small change. Expected: release speed plus turbo's memory, so the 125K decode
+  and prefill gains on top of the release's. Alternatively an admin accepts the Xcode license, and the Makefile builds
+  the offline metallib itself.
+
+**Hybrid backend (2026-12-06 15:45): `SPLASH_ENGINE=qwen4-hybrid`.**
+```bash
+MODEL_PROFILE=qwen4 SPLASH_ENGINE=qwen4-hybrid scripts/serve-splash.sh
+```
+- **Why the release was faster:** the source build had no `host-step.metallib`, so its log says `Metal host steps run
+  without keeping the GPU awake`. The GPU then idled between streamed expert loads during decode. The release has the
+  library, and its kernels are compiled offline.
+- **What the hybrid does:** the same splash/splash-qwen4 build, with `SPLASH_PREBUILT_METALLIB` (set by stack.env)
+  pointing at the release's `engine/splash.metallib`. The engine takes every kernel the release defines from it, plus
+  `host-step.metallib` from beside it. It compiles from its own sources only the 11 turbo-int4 functions the release
+  lacks, once, the first time one is needed (macOS caches the compile). The change is in `runtime/metal/MetalBackend.mm`
+  (`patches/0007-splash-1.7.7-hybrid-prebuilt-metallib.patch`).
+- **Checked:**
+  - The release and our sources differ by exactly those 11 functions (2,757 vs 2,768;
+    `dev/tests/turboquant/prebuilt_library_probe.mm`).
+  - The turbo kernel suite passes through the hybrid path.
+  - The release's precompiled INT8/BF16 kernels give byte-identical output to runtime-compiled 1.7.7 ones.
+- **A/B (2026-12-06 15:47–15:59, `logs/qwen4/kv-ab/20261206-154703/`).** AC power, High Power mode, Defender quiet.
+  One run per arm (±5% noise).
+
+  | | hybrid turbo-int4 | hybrid int8 | release int8 |
+  |---|---:|---:|---:|
+  | routed experts resident | **7,496 (73%)** | 7,061 (68%) | 7,061 (68%) |
+  | resident KV capacity | **163,825 tokens** | 147,441 | 147,441 |
+  | short prompt decode, code / explain | 135.8 / 117.0 tok/s | 151.2 / 110.0 | 151.2 / 109.1 |
+  | 32K cold: prefill / decode | 15.0 s / 85.2 | 15.0 s / 84.0 | 15.0 s / 85.1 |
+  | 110K cold: prefill / decode | 56.1 s / 86.8 | 56.7 s / 85.2 | 54.6 s / 89.1 |
+  | 125K cold: prefill / decode | 62.5 s / **96.9** | 63.9 s / 85.4 | 62.6 s / 90.0 |
+  | follow-up (+2K) at 32K / 110K / 125K | 1.1 s each | 1.1 s each | 1.1 s each |
+  | needle at 125K | found | found | found |
+
+  - **Hybrid turbo-int4 vs the release:** the same prefill and follow-ups, decode +7.7% at 125K (from draft acceptance, not faster steps: see the tuning round), and turbo's memory
+    (+435 experts, +16K tokens of resident KV).
+  - **Against the morning's source build at 125K:** prefill 70.6 → 62.5 s, decode 80.2 → 96.9 tok/s, follow-up
+    1.4 → 1.1 s. Over the same span the release control moved only 65.3 → 62.6 s.
+  - **Start:** the first start after a rebuild compiles the turbo kernels once (25 s); after that they're cached.
+  - **Default:** the qwen4 default is still `release-1.7.7`.
+
+**Memory vs the 27B at 113K (2026-12-06).** Unified memory, so this is RAM and GPU together.
+- Qwen4 hybrid turbo-int4 allocates 15.6 GiB at any context length; its process total is 16.3 GiB. That's 13.0 GiB of
+  weights (73% of experts resident), 0.4 GiB drafter, a 0.9 GiB KV pool and ~1.3 GiB of buffers.
+- The 27B allocates ~15.1 GiB at 113K: 10.3 GiB weights, 1.5 GiB drafter, ~1.8 GiB KV and ~1.5 GiB buffers. It's
+  ~14.7 at 90K and ~15.4 at 131K. These figures are extrapolated from a 2026-11-13 production snapshot.
+- Qwen4 fills its cap by design (spare memory holds more experts); a lower `SPLASH_MAX_MEMORY` gives memory back at
+  some decode speed. KV per token: Qwen4 turbo-int4 5,920 B, 27B turbo-int4 16,896 B.
+
+**Tuning round (2026-12-06 evening; HANDOFF-QWEN4 §9h).** Four parallel research agents (web, engine levers, accuracy,
+usability); GPU experiments run serially afterwards.
+- Web (`logs/qwen4/research-web-tuning-2026-12-06.md`):
+  - Qwen4 was trained for a 4-bit KV cache (vLLM recipe), which supports turbo-int4.
+  - The biggest open decode lever is a quant with smaller experts: ISTA-DASLab GSQ-RCO IQ3_XXS, 11.28 vs 13.20 GiB of
+    routed experts, estimated +15–30% decode. Not downloaded.
+  - Port Splash PR #1005 (aligned PLE row reads, +2–7% decode).
+  - Fix dsh's handling of Qwen4's `<|endoftext|>`-in-thinking stops.
+  - 85–97 tok/s at 110–125K is the best published figure for this model on 24 GB.
+- Usability (`logs/qwen4/research-usability-2026-12-06.md`). Seven script fixes; undo with
+  `patch -R -p1 < logs/qwen4/research-usability-2026-12-06.diff`:
+  - idle stop no longer stops a busy Qwen4 server (it watched a log 1.7.x doesn't write);
+  - process detection covers the launcher and the release's server;
+  - a warning when the running server differs from the config;
+  - start banner and ready time for 1.7.x;
+  - `status.sh` rows for 1.7.x;
+  - `doctor.sh` checks for 1.7.x;
+  - `SPLASH_ENGINE=qwen4-*` alone selects the qwen4 profile.
+- Compaction (reasoning `none`) couldn't reuse the cached prompt, because Qwen4's template names the effort first,
+  so it cost ~60 s at 115K. Fixed for qwen4-src/hybrid on 2026-12-07 (patches/0008, below).
+- Engine (`logs/qwen4/research-engine-levers-2026-12-06.md`):
+  - Decode takes 22–25 ms per cycle, flat from 32K to 125K. It's bound by DRAM weight streaming (~3.6 GB per cycle,
+    65–70%) plus host-step boundaries (1.2–2.5 ms); SSD misses are only ~0.5 ms, since experts hit 99.6%.
+  - Prefill and follow-ups are compute-bound.
+- **Correction:** turbo-int4's earlier decode gains at 125K (+11% in the morning, +7.7% in the afternoon) came from
+  draft acceptance in those runs, not faster steps. ms/cycle is equal across arms. Turbo's benefit on this machine is
+  memory headroom. Compare A/Bs by ms/cycle and tokens/cycle.
+- Accuracy (`logs/qwen4/research-accuracy-2026-12-06.md`). Built and tested offline; not run on the GPU yet.
+  - `scripts/eval-qwen4-accuracy.sh` covers needles at 16–125K × 3 depths, multi-hop at 110K, and 23 checkable tasks,
+    in ~15–20 min.
+  - `scripts/kl-qwen4-kv.sh` gives teacher-forced KL of int8 and turbo-int4 against bf16 KV. It needs
+    `patches/splash-1.7.7-teacher-logits-turbo-int4.patch` and takes ~15 min with no server.
+  - A decision rule picks among: keep turbo-int4, add Lloyd-Max levels, or build turbo-5.
+  - Splash applies Qwen's thinking sampling (T 1.0 / top_p 0.95 / top_k 20) to every request without its own,
+    compaction included. `SPLASH_DEFAULT_TEMPERATURE` would break a 1.7.x start.
+- Engine experiments, E0–E9 with commands, are in that report and HANDOFF §9h:
+  - decode-profile census (decides the host-step code change C1);
+  - 64G cache plus a reuse probe;
+  - 256K context;
+  - memory curve at 16G and 15G;
+  - porting upstream PRs #1005 and #991;
+  - the GSQ quant (needs a download).
+- SSD: recommended `SPLASH_CACHE_DISK=48G` (the quota is shared across the 1.7 cache root). ~15.7 GiB of stale caches
+  can be deleted with the user's OK.
+
+**Still to measure:** (110K/125K done above) a quiet-Defender rerun, turbo-int4 vs int8 once it's
+ported (`splash/splash-qwen4/TURBOQUANT-1.7.md`), `--activations` and `SPLASH_EXPERT_MEMORY` sizes, and the
+TriAttention K1 A/B (KV on the SSD for more experts; ask first: it needs the server stopped).
+
+**2026-12-07: longer context without more RAM, pi's compaction, compaction prompt fix** (HANDOFF-QWEN4 §9i). Checked
+on the CPU; round 2 on the GPU is still to run: `splash/tools/research/qwen4_tuning_round2.sh` (~40-50 min, writes a
+README.md that says how to judge it).
+- **256K window, sessions kept in RAM.**
+  - The qwen4 cap is now 262,144 (~0.1 GB of experts).
+  - Splash keeps a request's KV in RAM up to `/status` `context_bounds.resident` (180,209 tokens for hybrid turbo-int4
+    at 18G) and spills to the SSD past it (~20% slower decode).
+  - `scripts/dsh-env.sh` reads that bound and compacts under it: at 180,209 − 16,384 ≈ 163.8K tokens instead of 114.7K.
+    That is +43% context per session with no extra RAM and no decode cost.
+  - One request up to 256K is served instead of refused.
+  - The retained tail is 20,000 tokens, as in pi.
+  - Off: `DSH_COMPACT_IN_RESIDENT_KV=0` or `SPLASH_MAX_CONTEXT=131072`.
+- **pi's context manager in dsh** (`plugins/dsh-plugin-context-manager`; the qwen4 default, `DSH_CONTEXT_MANAGER=0` to
+  turn it off).
+  - At the compaction point it first replaces stale tool results with one-line stubs, down to 60% of the context:
+    superseded reads, re-run commands, then the oldest; never the last 6. The stubs say how to get the content back.
+  - The LLM summary runs only when that frees under 25%.
+  - Each crossing logs one line to `logs/context-manager.jsonl`.
+  - Tests: `node scripts/test-context-manager.mjs` (16/16) and `scripts/test-context-manager-e2e.sh` (14/14, real dsh
+    against a CPU fake server).
+- **Compaction prompt fix** (`patches/0008`, `SPLASH_NO_THINK_KEEPS_PREFIX=1` on qwen4-src/hybrid).
+  - dsh's thinking-off summary and the runaway steer render with the session's effort line and a closed think block,
+    so they reuse the cached prompt. That should be ~1 s instead of ~60-80 s per compaction at 115-160K.
+  - Test: `dev/tests/server/test_no_think_keeps_prefix.py` (4/4).
+  - Measured (round 2, 20261207-113310): the summary at ~178K tokens took 0.35 s to its first token with the fix and
+    98.4 s without it.
+- **Calibrated token meter** (`plugins/dsh-plugin-context-manager/token-meter.mjs`; the qwen4 default,
+  `DSH_QWEN_TOKEN_METER=0` to turn it off).
+  - dsh's meter prices new content at 4 characters a token. Qwen4 makes every digit a token, and the fixed rule
+    undercounted agent content by up to 45% (file reads full of numbers −44%, JSON −45%, logs −38%, markdown −26%).
+  - In round 2, a step of 30 reads was priced at ~121K, sent as 211K, and spilled to the SSD.
+  - The meter now prices digits at 1.3 tokens, other non-ASCII at 0.7, and other characters at 3.5 a token (never
+    under on 10 measured kinds of content; at most +17%), on top of the server's exact usage. A big batch is then
+    trimmed by the context manager before it is sent.
+  - Test: `scripts/test-context-manager-e2e.sh` (22/22, including a 24-read step with and without the meter).
+- **Round 2 passed** (`logs/qwen4/tuning/20261207-*-round2/VERDICT.md`):
+  - R1: 160K stays resident at 23.8 ms/cycle, against 27.5–28.9 when 200K spilled.
+  - R2: the summary reached its first token in 0.35 s, against 98.4 s.
+  - R3: 30 whole reads; the meter priced 228,974 before the third request, the context manager stubbed 12 reads, and
+    the request went out at 129,559 tokens, resident, with no summary and both keys right.
+- **Xcode:** the license is accepted, but `metal` needs the separate Metal Toolchain download. It would save the
+  one-time ~25 s turbo-kernel compile and enable host-step code work, not faster tokens. Until then the qwen4
+  engines build with `RUNTIME_METAL=1` (`config/stack.env`).
+
+**2026-12-08: ISTA's GSQ-RCO IQ3_XXS quant, the qwen4 default** (HANDOFF-QWEN4 E4; user decision after the speed
+and quality checks below). `QWEN4_QUANT=UD-IQ3_XXS` serves Unsloth's again; BACKEND=llama keeps Unsloth's.
+`OPERATE.md` is the manual: running, files, logs, tests. It's prepared for both engines' stores (release: 31 s, CPU).
+- **Speed A/B** (`logs/qwen4/kv-ab/20261208-110543/VERDICT.md`; qwen4-hybrid, turbo-int4, one sample each):
+  - decode **−5.5% time per cycle** (22.71 against 24.02 ms);
+  - 77% of experts in RAM against 72%;
+  - prefill equal;
+  - the needle at 160K found in both.
+- **Why:**
+  - Its routed experts are 11.28 GiB against 13.20, so more of them fit in the same 18G and fewer stream from the
+    SSD. Splash's docs give 11–23% decode per extra GiB of expert store.
+  - The publisher reports 100.2% of the base model's task average.
+  - Its token table is BF16 (0.95 GiB against 0.27), and its other weights are 1.78 GiB against 2.10.
+- **Files** (`~/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS/`, commit 44ffdcf, SHA-256 checked):
+  - part 1 (15.54 GB);
+  - the card's recommended BF16 n-gram table, `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` (40.96 GB), the checkpoint's own
+    table, unchanged;
+  - a hard link to that table named as part 2.
+  - Log and checksums: `logs/qwen4/downloads/gsq-iq3xxs-44ffdcf.*`.
+- **Splash 1.7.7 serves it unchanged.** Every tensor type is on its accepted list. Its installer prepared the files in
+  32 s, as family Qwen4-35B-A3B with RadixArk's DFlash2 draft, and its own digests match the Hub's.
+- **Serving:** `scripts/serve-splash.sh` passes `--model-dir` from `SPLASH_MODEL_DIR`, with no `--revision`. dsh's model
+  id comes from `--served-model-name`, so dsh needs no change. BACKEND=llama refuses this quant.
+- **The table streams from the SSD**, like Unsloth's. Its rows are 256 bytes against 72, and auto would size the row
+  cache by count to ~566 MiB. Round 2's stats showed:
+  - at most 998,561 rows held, with no evictions;
+  - the table stage at ~2% of decode;
+  - misses that were all first reads.
+  So `SPLASH_PLE_MEMORY=384M` (1,270,615 rows) is the default for this quant, and the rest of the memory goes to the
+  experts. In the A/B the bench filled 1,024,117 rows with no evictions. Each A/B arm's summary prints the cache's
+  evictions and hit rates.
+- **Quality check** (`scripts/kl-qwen4-kv.sh` arms take `FORMAT@QUANT`; no server may run; ~10–15 min):
+  `KL_ROWS=512 KL_ARMS="bf16@UD-IQ3_XXS bf16@GSQ-RCO-IQ3_XXS" scripts/kl-qwen4-kv.sh`.
+  - The same 127K-token text goes through both quants with bf16 KV, so only the weights differ.
+  - `kl-summary.md` gives each quant's NLL of the true tokens, ΔNLL ± 2 SE and a verdict line.
+  - **Result** (`logs/qwen4/kv-kl/20261208-123822/VERDICT.md`, 6.2 min): **equal quality**. NLL is 0.5765 against
+    0.5699, ΔNLL +0.0066 ± 0.0164 over 2,052 positions. Top-1 true is 86.4% against 86.8%, and recall 98.3% in both.
+- **A/B** (`scripts/ab-qwen4-kv.sh` arms take a quant third; ~30–40 min, run it in your own terminal with no other GPU
+  work):
+
+      ARMS="qwen4-hybrid:turbo-int4:UD-IQ3_XXS qwen4-hybrid:turbo-int4:GSQ-RCO-IQ3_XXS" PROMPT_SIZES=32000,110000,160000 \
+        scripts/ab-qwen4-kv.sh
+
+  An arm without a quant now uses the default, GSQ.

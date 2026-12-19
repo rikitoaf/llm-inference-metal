@@ -119,6 +119,9 @@
 # 4b. Runaway-reply guard (plugins/dsh-plugin-runaway, 2026-11-02). A reply that reasons past max_tokens used to end the
 #     whole run with nothing written; the guard steers the agent back with thinking off for that one step. Eval at xhigh,
 #     t1-t6: hidden pass 45.2% (18 runs) -> 84.7% (13 runs), no task regressed, mean wall 275 -> 265 s (SPEED_LOG).
+#     2026-12-09: the request after the rescue gets its effort back (before, "off" stuck for the rest of the session:
+#     120 of 139 requests in the first Qwen4 web session), and the turn goes on after the rescue instead of ending after
+#     one step (DSH-REVIEW-2026-12-09.md section 5; scripts/test-runaway.mjs, scripts/test-runaway-e2e.sh).
 - insert:
     - id: runaway
       name: /Users/abdul.rakib/agentMania/dsh-qwen-jev/plugins/dsh-plugin-runaway/index.mjs

@@ -17,8 +17,8 @@ say() { echo "$(date '+%Y-%m-%d %H:%M:%S') idle-stop[$$]: $*"; }
 trap '' HUP                                   # outlive the terminal or tool that started the server
 trap 'say "killed by a signal"; exit 1' TERM INT
 say "watching: stop after ${SPLASH_IDLE_STOP} without a request"
-activity="${SPLASH_LOG_DIR:-$STACK_ROOT/logs/splash}/steps.jsonl"
-[[ -f "$activity" ]] || activity="${SPLASH_LOG_DIR:-$STACK_ROOT/logs/splash}/serve.log"
+step_log="${SPLASH_LOG_DIR:-$STACK_ROOT/logs/splash}/steps.jsonl"
+console_log="${SPLASH_LOG_DIR:-$STACK_ROOT/logs/splash}/serve.log"
 
 while sleep 30; do
   if model_process_running; then seen=1
@@ -26,6 +26,11 @@ while sleep 30; do
   elif (( $(date +%s) - started > 900 )); then say "server never came up"; exit 0
   else continue
   fi
+  # Chosen at every check: a restart may have switched engines. Upstream 1.7.x engines (MODEL_PROFILE=qwen4) write no
+  # steps.jsonl, whose date then stayed that of the last 27B session, so before 2026-12-06 a Qwen4 server was stopped
+  # SPLASH_IDLE_STOP after its start, busy or not. Their per-request console lines in serve.log are the activity.
+  activity="$step_log"
+  if splash_engine_without_step_log_running || [[ ! -f "$step_log" ]]; then activity="$console_log"; fi
   last=$started
   [[ -f "$activity" ]] && m=$(stat -f %m "$activity") && (( m > last )) && last=$m
   idle=$(( $(date +%s) - last ))
